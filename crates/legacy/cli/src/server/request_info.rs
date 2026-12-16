@@ -1,14 +1,46 @@
-use std::{
-    convert::Infallible,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rocket::{
     Request,
-    http::Method,
+    http::{Method, Status},
     request::{FromRequest, Outcome},
 };
 use uuid::Uuid;
+
+/// Incoming server credential, separate from all provider and registry credentials.
+pub struct ServerKey(Option<String>);
+
+impl ServerKey {
+    pub fn new(key: Option<String>) -> anyhow::Result<Self> {
+        if key.as_ref().is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic())) {
+            anyhow::bail!("MIRAI_SERVER_API_KEY must contain visible ASCII characters without spaces");
+        }
+        Ok(Self(key))
+    }
+
+    fn accepts(
+        &self,
+        request: &Request<'_>,
+    ) -> bool {
+        let Some(key) = &self.0 else {
+            return true;
+        };
+        let headers = request.headers();
+        let mut credentials = headers.get("x-api-key").chain(headers.get("authorization").filter_map(|s| {
+            let (scheme, token) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        }));
+        credentials.next().is_some_and(|s| constant_time_eq::constant_time_eq(s.as_bytes(), key.as_bytes()))
+            && credentials.next().is_none()
+    }
+}
+
+#[rocket::catch(401)]
+pub fn unauthorized() -> rocket::serde::json::Json<serde_json::Value> {
+    rocket::serde::json::Json(
+        serde_json::json!({"type":"error","error":{"type":"authentication_error","message":"Missing or invalid server API key"}}),
+    )
+}
 
 pub struct RequestInfo {
     pub method: Method,
@@ -40,9 +72,12 @@ impl RequestInfo {
 
 #[rocket::async_trait]
 impl<'a> FromRequest<'a> for &'a RequestInfo {
-    type Error = Infallible;
+    type Error = ();
 
     async fn from_request(request: &'a Request<'_>) -> Outcome<Self, Self::Error> {
+        if request.rocket().state::<ServerKey>().is_some_and(|key| !key.accepts(request)) {
+            return Outcome::Error((Status::Unauthorized, ()));
+        }
         Outcome::Success(request.local_cache(|| RequestInfo::new(request.method(), request.uri().to_string())))
     }
 }

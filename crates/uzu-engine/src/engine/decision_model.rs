@@ -25,6 +25,8 @@ pub enum DecisionModelError<B: Backend> {
     ContextOverflow,
     #[error("Decision error: {0}")]
     Decision(#[from] DecisionError<B>),
+    #[error("Invalid decision readout row counts")]
+    InvalidReadout,
     #[error("Input is empty")]
     EmptyInput,
     #[error("Option count {option_count} is outside 1..={answer_count}")]
@@ -98,7 +100,7 @@ impl<B: Backend> DecisionModel<B> {
         let logits = self.decision.encode(&token_ids, input.len() as u32, &mut command_buffer)?;
         let mut output_buffer = self
             .context
-            .create_buffer_gpu(answer_count * DataType::F32.size_in_bytes())
+            .create_buffer_gpu(self.decision_config.readout_rows() * DataType::F32.size_in_bytes())
             .map_err(DecisionModelError::Backend)?;
         command_buffer.encode_copy(&logits, &mut output_buffer);
         drop(logits);
@@ -109,7 +111,8 @@ impl<B: Backend> DecisionModel<B> {
         let prefill_duration = prefill_start.elapsed();
 
         let temperature = self.decision_config.temperature;
-        let logits = self.context.copyout::<f32>(&output_buffer).await.map_err(DecisionModelError::Backend)?;
+        let mut logits = self.context.copyout::<f32>(&output_buffer).await.map_err(DecisionModelError::Backend)?;
+        self.decision_config.pool_logits(&mut logits);
         let scaled = logits[..option_count].iter().map(|logit| logit / temperature).collect::<Vec<_>>();
         let max = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let exps = scaled.iter().map(|logit| (logit - max).exp()).collect::<Vec<_>>();
@@ -133,6 +136,17 @@ impl<B: Backend> Engine<B> {
         let config_file_path = model_path.join("config.json");
         let config_file_content = file::read(config_file_path).await?;
         let config = serde_json::from_slice::<DecisionModelConfig>(&config_file_content)?;
+
+        if let Some(widths) = &config.decision.rows_per_code
+            && (widths.len() != config.decision.codes.len()
+                || widths.contains(&0)
+                || widths
+                    .iter()
+                    .try_fold(0usize, |n, &w| n.checked_add(w))
+                    .is_none_or(|n| n > config.decoder_config.vocab_size as usize))
+        {
+            return Err(DecisionModelError::InvalidReadout);
+        }
 
         let tokenizer_file_path = model_path.join("tokenizer.json");
         let tokenizer_file_content = file::read(tokenizer_file_path).await?;

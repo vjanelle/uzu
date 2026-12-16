@@ -13,9 +13,11 @@ use uzu::{
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, handle_chat_completions, handle_decisions, handle_models,
-        handle_system_one,
+        ChatState, DecisionState, ServerState, anthropic,
+        dashboard::{self, Dashboard},
+        handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
+        request_info::{ServerKey, unauthorized},
     },
 };
 
@@ -26,8 +28,17 @@ pub async fn run_server(
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
+    permission_model: Option<String>,
+    command_risk_model: Option<PathBuf>,
+    momonga_model: Option<PathBuf>,
     measure_energy: bool,
 ) -> Result<()> {
+    let key = match std::env::var("MIRAI_SERVER_API_KEY") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let server_key = ServerKey::new(key)?;
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -45,6 +56,10 @@ pub async fn run_server(
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
 
     let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
+
+    if permission_model.is_some() && !resolved.is_chat_capable() {
+        bail!("--permission-model requires a chat server");
+    }
 
     let spinner = ProgressBar::new_spinner();
     spinner.enable_steady_tick(Duration::from_millis(100));
@@ -72,6 +87,8 @@ pub async fn run_server(
     };
 
     let rocket = rocket::custom(config)
+        .manage(server_key)
+        .register("/", rocket::catchers![unauthorized])
         .manage(ServerState {
             model_name: model_name.clone(),
         })
@@ -99,16 +116,68 @@ pub async fn run_server(
                 seed,
             })
         });
-        let session = engine.chat(resolved, chat_config).await.context("Failed to create chat session")?;
+        let instance =
+            engine.chat_instance(resolved.clone(), chat_config).await.context("Failed to load chat model")?;
+        let session = engine.chat_with_instance(&instance).await.context("Failed to create chat session")?;
+        let mut reviewer_name = None;
+        let reviewer = if let Some(reference) = permission_model {
+            let judge = if reference == model {
+                resolved.clone()
+            } else {
+                engine
+                    .resolve_model(reference.clone())
+                    .await?
+                    .with_context(|| format!("Permission model not found: {reference}"))?
+            };
+            if judge.is_remote() {
+                bail!("--permission-model must run on device");
+            }
+            let mut name = judge.identifier.clone();
+            if momonga_model.is_some() {
+                name.push_str(" + Momonga");
+            }
+            if command_risk_model.is_some() {
+                name.push_str(" + Yannelli v1.5");
+            }
+            reviewer_name = Some(name);
+            let authorizer = if judge == resolved {
+                // A separate context protects both the conversation cache and the review prompt.
+                anthropic::Authorizer::chat(engine.chat_with_instance(&instance).await?, thinking_support)?
+            } else {
+                if judge.is_downloadable() {
+                    engine.downloader(&judge)?.download().await?;
+                }
+                if judge.specializations.contains(&ModelSpecialization::Decision {}) {
+                    engine.decision(judge).await?.into()
+                } else if judge.is_chat_capable() {
+                    let support = ThinkingSupport::for_model(&judge);
+                    anthropic::Authorizer::chat(engine.chat(judge, ChatConfig::default()).await?, support)?
+                } else {
+                    bail!("--permission-model requires an on-device decision or chat model");
+                }
+            };
+            Some(
+                anthropic::Reviewer::new(&engine, authorizer, command_risk_model, momonga_model)
+                    .await?
+                    .with_refusal_log(),
+            )
+        } else {
+            None
+        };
         let state = ChatState {
             session: Arc::new(Mutex::new(session)),
             thinking_support,
             prefix_cache,
         };
         let rocket = rocket
+            .manage(Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy))
+            .manage(reviewer)
             .manage(state)
-            .mount("/", routes![handle_chat_completions, handle_models])
-            .mount("/v1", routes![handle_chat_completions, handle_models]);
+            .mount("/", routes![handle_chat_completions, handle_models, dashboard::page, dashboard::metrics])
+            .mount(
+                "/v1",
+                routes![handle_chat_completions, handle_models, anthropic::messages, anthropic::count_tokens],
+            );
         let prefix_cache_enabled = if prefix_cache {
             "enabled"
         } else {
@@ -116,13 +185,17 @@ pub async fn run_server(
         };
         let details = format!(
             concat!(
+                "Dashboard: http://{host}:{port}/dashboard\n",
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
                 "📝 Endpoints:\n",
+                "   POST /v1/messages and /v1/messages/count_tokens\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
+            host = host,
+            port = port,
             prefix_cache_enabled = prefix_cache_enabled,
         );
-        (rocket, "OpenAI-compatible server", details)
+        (rocket, "OpenAI and Anthropic-compatible server", details)
     };
 
     if let Some(ref file_logger) = file_logger {

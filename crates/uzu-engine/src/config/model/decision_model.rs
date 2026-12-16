@@ -13,4 +13,31 @@ pub struct DecisionModelConfig {
 pub struct DecisionConfig {
     pub codes: Box<[String]>,
     pub temperature: f32,
+    /// Number of consecutive readout rows per answer, including alternative spellings.
+    #[serde(default)]
+    pub rows_per_code: Option<Box<[usize]>>,
+}
+
+impl DecisionConfig {
+    pub fn readout_rows(&self) -> usize {
+        self.rows_per_code.as_ref().map_or(self.codes.len(), |widths| widths.iter().sum())
+    }
+
+    pub fn pool_logits(
+        &self,
+        logits: &mut [f32],
+    ) {
+        if let Some(widths) = &self.rows_per_code {
+            let mut offset = 0;
+            for (i, &width) in widths.iter().enumerate() {
+                let group = &logits[offset..offset + width];
+                logits[i] = if group.iter().all(|x| x.is_finite()) {
+                    group.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                } else {
+                    f32::NAN
+                };
+                offset += width;
+            }
+        }
+    }
 }

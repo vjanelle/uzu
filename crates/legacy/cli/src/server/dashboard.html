@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>uzu · Server metrics</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light;--ink:#1e202a;--muted:#636979;--line:#e2e4eb;--soft:#f7f8fb;--accent:#694bde;--green:#087955;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink);background:var(--soft);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{background:none;border:0;padding:0}
+button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #927aff;outline-offset:3px}
+[hidden]{display:none!important}
+header{border-bottom:1px solid var(--line);background:white}
+.wrap{max-width:1296px;padding:0 42px;margin:auto}
+.row,header .wrap,.brand,.counter,.state,.controls,.head,.key,.badge,.labels{display:flex;align-items:center}
+header .wrap,.head,.row{justify-content:space-between}
+header .wrap{height:68px}
+.brand{gap:12px;font-weight:550;color:#565967}
+.logo{color:var(--ink);font-size:26px;font-weight:750;letter-spacing:-1.5px;margin-left:-6px;line-height:1;padding-bottom:5px}
+.slash{font-size:19px;color:#c5c8d2;font-weight:350;margin:0 3px}
+.controls{gap:16px}
+.muted,.labels,footer,.key{color:var(--muted);font-size:12px}
+.state,.badge{gap:7px;font-size:12px;font-weight:550;color:var(--green);background:#e7f7f0;border-radius:20px;padding:4px 10px;width:max-content}
+.state:before,.badge:before,.key:before{content:"";display:block;background:currentColor;border-radius:50%;width:7px;height:7px}
+.state.wait,.badge.wait{background:#f1f2f6;color:var(--muted)}
+.state.error,.badge.error{background:#fff0ec;color:#b13d25}
+.control,select,input{border:1px solid #d9dce5;background:white;border-radius:7px;padding:7px 12px;font-size:13px;font-weight:500}
+.control{display:flex;align-items:center;gap:8px;justify-content:center;min-width:95px}
+.control:hover,select:hover{background:var(--soft)}
+.title{padding:31px 0 24px;gap:24px;flex-wrap:wrap}
+h1{font-size:clamp(22px,2.3vw,29px);letter-spacing:-.8px;line-height:1.25;font-weight:630;overflow-wrap:anywhere}
+.labels{gap:7px;margin-top:7px}
+.counter{gap:29px}
+.counter>div{display:grid;gap:2px}
+.counter span{color:var(--muted);font-size:12px}
+.counter b{font-size:22px;font-weight:580;letter-spacing:-.5px}
+.panel,.metric,dialog{border:1px solid var(--line);background:white;border-radius:13px;box-shadow:0 2px 4px #20234003,0 1px 2px #20234004}
+.cards,.grid{display:grid;gap:16px}
+.cards{grid-template-columns:repeat(4,minmax(0,1fr))}
+.metric{text-align:left;padding:18px 20px;position:relative;min-width:0}
+.metric:hover{border-color:var(--color)}
+.metric[aria-pressed=true]{box-shadow:inset 0 0 0 .5px var(--color);border-color:var(--color)}
+.metric .key{font-weight:530;color:#525869;font-size:13px;gap:8px}
+.key:before{background:var(--color);width:8px;height:8px}
+.figure{display:flex;align-items:baseline;gap:6px;margin-top:8px}
+.value{font-size:30px;letter-spacing:-1.1px;font-weight:600;line-height:1.3}
+.unit{font-size:12px;color:var(--muted)}
+.spark{height:32px;width:32%;position:absolute;bottom:22px;right:18px}
+.metric{container-type:inline-size}
+@container (max-width:215px){.spark{display:none}}
+.grid{grid-template-columns:minmax(0,2.1fr) minmax(315px,1fr);margin-top:16px;align-items:start}
+.panel{min-width:0;overflow:hidden}
+.head{padding:20px 22px 14px;gap:12px;min-height:62px}
+h2{font-size:16px;letter-spacing:-.3px;font-weight:610}
+.head .muted{margin-top:3px}
+.plot{position:relative;height:224px;margin:0 20px 16px}
+.plot svg{width:100%;height:100%;overflow:visible;display:block}
+.plot text{fill:#737989;font-size:11px}
+.empty{display:grid;place-content:center;color:var(--muted);font-size:13px;text-align:center;padding:20px;min-height:120px}
+.plot .empty{position:absolute;inset:0;pointer-events:none}
+.tip{position:absolute;top:4px;background:#242636;color:white;border-radius:7px;padding:8px 12px;pointer-events:none;font-size:12px;box-shadow:0 3px 8px #25264722;z-index:2;white-space:pre-line}
+.runtime{align-self:stretch;display:flex;flex-direction:column}
+.runtime .head{padding-bottom:12px}
+dl{margin:0 22px 8px;display:grid;flex:1;grid-template-rows:repeat(5,1fr)}
+dl .row{border-top:1px solid #ebedf2;padding:10px 0;gap:10px}
+dt{font-size:13px;color:#535969;display:flex;align-items:center;gap:10px}
+dt svg{color:#85899a;flex-shrink:0}
+dd{margin:0;font-weight:560;font-size:13px}
+.tables{align-items:stretch}
+.table-wrap{overflow:auto;max-height:360px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:13px;white-space:nowrap}
+th,td{padding:11px 12px;border-bottom:1px solid #eef0f4}
+th{font-size:11px;font-weight:550;color:var(--muted);position:sticky;top:0;background:#f9fafc}
+td:first-child,th:first-child{text-align:left;padding-left:22px}
+td:last-child,th:last-child{padding-right:22px}
+td:first-child{color:var(--muted);font-size:12px}
+tbody tr:last-child td{border:0}
+td:nth-child(2),th:nth-child(2){text-align:left}
+tbody tr:hover{background:#fafaff}
+.badge{font-size:11px;padding:3px 8px;gap:5px}
+.badge:before{width:6px;height:6px}
+tr.running{background:#f7f6ff}
+.review td,.review th{padding-left:6px;padding-right:6px}
+.review .has-detail td{border-bottom:none;padding-bottom:4px}
+.review .detail td{padding-top:0;font-size:11px;white-space:normal;color:var(--muted)}
+.review :is(td,th):first-child{padding-left:18px}
+.review :is(td,th):last-child{padding-right:18px}
+footer{padding:19px 0 29px;gap:12px;flex-wrap:wrap}
+dialog{padding:26px;width:min(400px,90vw);color:inherit}
+dialog::backdrop{background:#21233750;backdrop-filter:blur(3px)}
+dialog p{color:var(--muted);margin:10px 0 14px}
+input{width:100%;padding:10px}
+dialog button{background:var(--accent);color:white;border-radius:7px;padding:9px 16px;width:100%;margin-top:12px}
+#failure{color:#bc4229}
+@media(max-width:1080px){.spark{display:none}.wrap{padding:0 24px}.grid{grid-template-columns:minmax(0,1.8fr) minmax(310px,1fr)}.counter{gap:19px}.metric{padding:15px}th,td{padding:10px 8px}}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.spark{display:block}.title{gap:16px}.counter{width:100%;justify-content:space-between}.counter>div{display:flex;align-items:baseline;gap:6px}.counter b{font-size:18px}.controls{gap:10px}#uptime{display:none}.plot{height:200px}}
+@media(max-width:540px){.wrap{padding:0 14px}.cards,.grid{gap:10px}.grid{margin-top:10px}.title{padding:22px 0 16px}.brand{gap:7px;font-size:12px}.brand svg{width:26px}.logo{font-size:22px;margin-left:-3px}.slash{margin:0}.control{min-width:34px;padding:8px}.control span,.spark{display:none}.counter{gap:6px}.counter>div{display:grid;gap:0}.metric{padding:13px}.metric .key{font-size:12px}.value{font-size:24px}.head{padding:15px}.plot{margin:0 12px 12px}.head select{font-size:12px;padding:6px}.head .muted{font-size:11px}.review td,.review th{padding-left:5px;padding-right:5px}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand"><svg aria-hidden="true" width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="#694bde" stroke-width="3.5" stroke-linecap="round"><path d="M4 8v7a12 12 0 0 0 24 0V5"/><path d="M10 5v10a6 6 0 0 0 12 0V8M16 5v10"/></svg><span class="logo">uzu</span><span class="slash">/</span>Server metrics</div>
+  <div class="controls"><span class="muted" id="uptime"></span><span id="state" class="state wait" role="status">Connecting</span>
+    <button class="control" id="pause" aria-label="Pause updates"><svg width="13" height="14" viewBox="0 0 14 14" aria-hidden="true"><path id="icon" fill="currentColor" d="M2 1h3v12H2zM9 1h3v12H9z"/></svg><span>Pause</span></button>
+  </div>
+</div></header>
+<main class="wrap">
+  <div class="row title">
+    <div><h1 id="model">Inference server</h1><div class="labels" id="activity">Waiting for server metrics</div></div>
+    <div class="counter">
+      <div><span>Active</span><b id="active">—</b></div><div><span>Queued</span><b id="queued">—</b></div>
+      <div><span>Completed</span><b id="completed">—</b></div><div><span>Interrupted</span><b id="interrupted">—</b></div>
+    </div>
+  </div>
+  <section class="cards" id="cards" aria-label="Latest request. Select a metric to chart it."></section>
+  <div class="grid">
+    <section class="panel">
+      <div class="head"><div><h2 id="chartTitle">Decode speed</h2><p class="muted" id="chartLabel">Completed requests</p></div>
+        <select id="range" aria-label="Request history length"><option value="20">Last 20 requests</option><option value="60">Last 60 requests</option><option value="120">Last 120 requests</option></select>
+      </div>
+      <div class="plot" id="plot" tabindex="0" aria-label="Request history. Use the arrow keys to inspect samples.">
+        <svg id="graph" role="img" aria-labelledby="chartTitle chartLabel"></svg><p class="empty" id="noData">Waiting for the first completed request</p>
+        <div id="tip" class="tip" role="status" hidden></div>
+      </div>
+    </section>
+    <section class="panel runtime"><div class="head"><h2>Runtime</h2><span class="muted">Latest reply</span></div><dl id="details"></dl></section>
+  </div>
+  <div class="grid tables">
+    <section class="panel">
+      <div class="head"><h2>Recent requests</h2><span class="muted" id="requestCount"></span></div>
+      <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
+      <p class="empty" id="noRequests">Chat requests will appear here.</p>
+    </section>
+    <section class="panel"><div class="head"><div><h2>Permission checks</h2><p class="muted" id="reviewer"></p></div>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#787e91" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6q0 6 8 10 8-4 8-10V6Z"/><path d="m9 12 2 2 4-5"/></svg></div>
+      <div class="table-wrap"><table class="review" aria-label="Permission checks"><thead><tr><th>Time</th><th>Verdict</th><th title="Permission model probability that the action is safe and authorized">P(safe)</th><th>Latency</th></tr></thead><tbody id="checks"></tbody></table></div>
+      <p id="noReviews" class="empty">Waiting for permission checks</p>
+    </section>
+  </div>
+  <footer class="row"><span>In-memory history · Up to 120 requests and 120 checks</span><span id="updated"></span></footer>
+</main>
+<dialog id="login" aria-labelledby="loginTitle"><form id="auth"><h2 id="loginTitle">Connect to the server</h2>
+  <p>Enter the server API key. This tab keeps it in memory until you reload or close it.</p>
+  <input id="password" type="password" aria-label="Server API key" placeholder="Server API key" autocomplete="off" required>
+  <div id="failure" role="alert"></div><button>Connect</button>
+</form></dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const number = (n, digits = 0, unit = "") => Number.isFinite(n)
+  ? n.toLocaleString("en-US", {maximumFractionDigits:digits}) + unit : "—";
+const time = at => new Date(at).toLocaleTimeString("en-GB", {hour12:false});
+const metrics = [
+  {name:"Decode speed", color:"#694bde", unit:"tok/s", get:s => s.decode},
+  {name:"Prefill speed", color:"#008675", unit:"tok/s", get:s => s.prefill},
+  {name:"Time to first token", color:"#c27317", unit:"ms", get:s => s.ttft == null ? null : s.ttft * 1000},
+  {name:"Prefix cache hit rate", color:"#3577d6", unit:"%", get:s => s.input && s.cached != null ? 100*s.cached/s.input : null}
+];
+let selected = metrics[0], data, points = [], cursor = null;
+for (const metric of metrics) {
+  const button = document.createElement("button");
+  button.className = "metric";
+  button.style.setProperty("--color", metric.color);
+  button.innerHTML = `<span class="key">${metric.name}</span>
+    <span class="figure"><span class="value">—</span><span class="unit">${metric.unit}</span></span>
+    <svg class="spark" aria-hidden="true" viewBox="0 0 90 32" preserveAspectRatio="none"></svg>`;
+  button.onclick = () => { selected = metric; cursor = null; chart(); };
+  $("cards").append(button);
+  metric.button = button;
+}
+
+// Keep gaps where a backend omitted a measurement. Space samples by completion order.
+function series(samples, metric, left, right, top, bottom, min, max) {
+  return samples.map((s,i) => {
+    const value = metric.get(s);
+    if (!Number.isFinite(value)) return null;
+    const x = samples.length === 1 ? (left+right)/2 : left+(right-left)*i/(samples.length-1);
+    const y = max === min ? (top+bottom)/2 : bottom-(bottom-top)*(value-min)/(max-min);
+    return {x,y,value,s};
+  });
+}
+
+function trace(samples, color, bottom, spark = false) {
+  let svg = "", path = "", start;
+  samples.forEach((p,i) => {
+    if (!p) return;
+    if (!path) start = p.x;
+    path += (path ? "L" : "M")+p.x+","+p.y;
+    if (samples[i+1]) return;
+    if (start !== p.x) {
+      if (!spark) svg += `<path fill="url(#fade)" d="${path}V${bottom}H${start}Z"/>`;
+      svg += `<path d="${path}" fill="none" stroke="${color}" stroke-linejoin="round" stroke-width="2"/>`;
+    } else svg += `<circle cx="${p.x}" cy="${p.y}" r="${spark?2:3}" fill="${color}"/>`;
+    path = "";
+  });
+  return svg;
+}
+
+function chart() {
+  for (const m of metrics) m.button.setAttribute("aria-pressed", m === selected);
+  const samples = data?.history.slice(-Number($("range").value)) ?? [];
+  const {color,unit,name} = selected;
+  $("chartTitle").textContent = name;
+  $("chartLabel").textContent = "Completed requests · "+unit;
+  const values = samples.map(selected.get).filter(Number.isFinite);
+  $("noData").hidden = values.length > 0;
+  $("graph").innerHTML = "";
+  points = [];
+  $("tip").hidden = true;
+  if (!values.length) {
+    $("noData").textContent = samples.length ? "No measurements in this range" : "Waiting for the first completed request";
+    return;
+  }
+  const width = $("plot").clientWidth, bottom = $("plot").clientHeight-30;
+  const left = 54, right = width-24;
+  const peak = Math.max(1,...values);
+  const step = 10 ** Math.floor(Math.log10(peak/4));
+  const max = unit === "%" ? 100 : 4 * Math.ceil(peak/(4*step)) * step;
+  let svg = `<defs><linearGradient id="fade" x2="0" y2="1">
+    <stop stop-color="${color}" stop-opacity=".18"/><stop offset="1" stop-color="${color}" stop-opacity=".01"/>
+    </linearGradient></defs>`;
+  for (let i=0; i<=4; i++) {
+    const y = bottom-(bottom-12)*i/4;
+    svg += `<path d="M${left},${y}H${right}" stroke="#e8eaf0"/>
+      <text x="${left-10}" y="${y+4}" text-anchor="end">${number(max*i/4,2)}</text>`;
+  }
+  const line = series(samples,selected,left,right,12,bottom,0,max);
+  points = line.filter(Boolean);
+  svg += trace(line,color,bottom);
+  const skip = Math.max(1,Math.ceil(points.length*76/(right-left)));
+  points.forEach(({x,y,s},i) => {
+    if (points.length <= 24 || i === points.length-1)
+      svg += `<circle cx="${x}" cy="${y}" r="4" stroke="white" stroke-width="1.5" fill="${color}"/>`;
+    if ((points.length-1-i)%skip === 0)
+      svg += `<text x="${x}" y="${bottom+22}" text-anchor="middle">#${s.id}</text>`;
+  });
+  $("graph").innerHTML = svg + `<circle id="point" r="5" fill="white" stroke="${color}" stroke-width="3" visibility="hidden"/>`;
+  inspect(points.find(p => p.s.id === cursor));
+}
+function inspect(point) {
+  cursor = point?.s.id;
+  $("tip").hidden = !point;
+  $("point")?.setAttribute("visibility",point ? "visible" : "hidden");
+  if (!point) return;
+  const {s,x,y,value} = point;
+  $("point").setAttribute("cx",x);
+  $("point").setAttribute("cy",y);
+  $("tip").textContent = `#${s.id} · ${time(s.at)}\n${number(value,2)} ${selected.unit}`;
+  $("tip").style.left = Math.max(0,Math.min(x-58,$("plot").clientWidth-$("tip").offsetWidth))+"px";
+  $("tip").style.top = (y<68 ? y+12 : y-65)+"px";
+}
+$("range").onchange = chart;
+$("plot").onpointermove = event => {
+  if (!points.length) return;
+  const x = event.clientX-$("plot").getBoundingClientRect().left;
+  inspect(points.reduce((a,b) => Math.abs(b.x-x)<Math.abs(a.x-x) ? b : a));
+};
+$("plot").onpointerleave = $("plot").onblur = () => inspect(null);
+$("plot").onkeydown = event => {
+  if (event.key === "Escape") inspect(null);
+  if (!points.length || !["ArrowLeft","ArrowRight"].includes(event.key)) return;
+  event.preventDefault();
+  const i = points.findIndex(p => p.s.id === cursor);
+  const prev = event.key === "ArrowLeft";
+  inspect(points[i<0 ? (prev ? points.length-1 : 0) : Math.max(0,Math.min(points.length-1,i+(prev?-1:1)))]);
+};
+new ResizeObserver(chart).observe($("plot"));
+
+function row(table, id, columns) {
+  const tr = table.insertRow();
+  tr.title = "Request #"+id;
+  for (const text of columns) tr.insertCell().textContent = text;
+  return tr;
+}
+function render(d) {
+  const elapsed = Math.max(0, Math.floor((Date.now()-d.started)/1000));
+  $("uptime").textContent = "Uptime "+Math.floor(elapsed/3600)+"h "+Math.floor(elapsed/60)%60+"m";
+  $("updated").textContent = "Updated "+time(Date.now());
+  if (data && JSON.stringify(d) === JSON.stringify(data)) return;
+  data = d;
+  $("model").textContent = d.model;
+  $("activity").textContent = (d.active.length ? "Processing" : "Idle") + " · Prefix cache "+(d.prefix_cache ? "on" : "off");
+  $("active").textContent = d.active.length;
+  for (const key of ["queued","completed","interrupted"]) $(key).textContent = number(d[key]);
+  const latest = d.active.at(-1) ?? d.history.at(-1) ?? {};
+  const recent = d.history.slice(-20);
+  for (const m of metrics) {
+    const value = m.get(latest);
+    m.button.querySelector(".value").textContent = number(value,value>=1000 ? 0 : 1);
+    const values = recent.map(m.get).filter(Number.isFinite);
+    const line = series(recent,m,2,88,4,28,Math.min(...values),Math.max(...values));
+    m.button.querySelector(".spark").innerHTML = values.length>1 ? trace(line,m.color,28,true) : "";
+  }
+  chart();
+  $("details").replaceChildren();
+  for (const [name,value,icon] of [
+    ["Peak memory",number(latest.memory == null ? null : latest.memory/2**30,2," GiB"),"M4 4h12v12H4zM8 8h4v4H8zM7 1v3m6-3v3M7 16v3m6-3v3M1 7h3m-3 6h3m12-6h3m-3 6h3"],
+    ["Energy",d.measure_energy ? number(latest.joules,2," J") : "Off","M12 1 3 12h6l-1 7 9-11h-6z"],
+    ["Speculative decoding",number(latest.accepted,2," tok/pass"),"M2 4l8 6-8 6zM10 4l8 6-8 6z"],
+    ["Cached input",number(latest.cached,0," tok"),"M3 6l7-4 7 4-7 4zM3 10l7 4 7-4M3 14l7 4 7-4"],
+    ["Generated output",number(latest.output,0," tok"),"M3 4h14M3 10h9M3 16h6M14 13l3 3-3 3"]
+  ]) {
+    const item = document.createElement("div");
+    item.className = "row";
+    item.innerHTML = `<dt><svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="${icon}"/></svg>${name}</dt><dd></dd>`;
+    item.lastChild.textContent = value;
+    $("details").append(item);
+  }
+  $("requests").replaceChildren();
+  const requests = [...d.history,...d.active].reverse();
+  $("noRequests").hidden = requests.length > 0;
+  $("requestCount").textContent = number(requests.length)+" shown";
+  for (const s of requests) {
+    const active = d.active.includes(s);
+    const tr = row($("requests"),s.id,[time(s.at),s.api,number(s.input),number(s.cached),number(s.output),
+      number(s.decode,1," tok/s"),active ? "Active" : number(s.seconds,2," s")]);
+    if (active) tr.className = "running";
+  }
+  $("reviewer").textContent = d.reviewer ?? "No permission model";
+  $("noReviews").hidden = d.reviews.length > 0;
+  $("noReviews").textContent = d.reviewer ? "Waiting for permission checks" : "Start the server with --permission-model to see checks.";
+  $("checks").replaceChildren();
+  for (const check of [...d.reviews].reverse()) {
+    const tr = row($("checks"),check.request,[time(check.at),"",number(check.score == null ? null : check.score*100,2,"%"),number(check.ms,1," ms")]);
+    const badge = document.createElement("span");
+    const flagged = check.outcome === "flagged", safe = check.outcome === "not_flagged";
+    const risk = check.command_risk;
+    const review = check.reason === "yannelli_needs_review";
+    const guard = check.momonga;
+    const uncertain = check.reason === "d3_uncertain";
+    badge.className = "badge"+(safe ? "" : flagged && !review && !uncertain ? " error" : " wait");
+    badge.textContent = safe ? "Not flagged" : review ? "Review" : uncertain ? "Uncertain" : flagged ? "Flagged" : "Unavailable";
+    tr.cells[1].append(badge);
+    const notes = [];
+    if (check.reason === "project_removal_approved") notes.push("Single project file · Bash risk advisory");
+    if (check.reason === "chat_flagged") notes.push("Permission model declined");
+    if (check.outcome === "unavailable" && check.reason) notes.push(check.reason.replaceAll("_"," "));
+    if (uncertain) notes.push("Manual review required · Approval threshold 99%");
+    if (guard?.status === "scored") notes.push("Momonga · P(safe) "+number(guard.value*100,2,"%"));
+    if (guard?.status === "failed") notes.push("Momonga unavailable · "+guard.value);
+    if (guard?.status === "skipped") {
+      const reason = {
+        github_cli_required: "Direct GitHub fetch refused · Use the GitHub CLI (gh)",
+        too_long: "Momonga skipped · Over 1,024 tokens",
+        context: "Momonga skipped · Tool or policy requires full context",
+        input_too_long: "Check skipped · Input or syntax tree too large",
+        timeout: "Check skipped · Bash parser timed out",
+        refused: "Check skipped · Unsupported Bash command or syntax",
+        error: "Check skipped · Invalid Bash input or parser error",
+        invalid_request: "Check skipped · Missing or unsupported context"
+      };
+      notes.push(reason[guard.value] ?? "Momonga skipped · "+guard.value.replaceAll("_"," "));
+    }
+    if (check.bash) {
+      const count = check.bash.commands;
+      notes.push("Bash · "+count+(count === 1 ? " command" : " commands"), ...check.bash.effects);
+    }
+    if (risk) notes.push("Bash · Risk "+number(risk.risky*100,2,"%")+" · Needs review "+number(risk.needs_review*100,2,"%"));
+    if (check.risk_error) notes.push("Bash risk unavailable · "+check.risk_error.replaceAll("_"," "));
+    if (notes.length) {
+      tr.className = "has-detail";
+      const detail = row($("checks"),check.request,[notes.join(" · ")]);
+      detail.className = "detail";
+      detail.cells[0].colSpan = 4;
+    }
+  }
+}
+
+let key = "", paused = false, timer, pending;
+function statusLabel(text, style = "") {
+  $("state").textContent = text;
+  $("state").className = "state "+style;
+}
+async function poll() {
+  clearTimeout(timer);
+  if (paused || pending) return;
+  pending = new AbortController();
+  const timeout = setTimeout(() => pending.abort(),5000);
+  try {
+    const response = await fetch("/dashboard/metrics", {
+      headers:key ? {"x-api-key":key} : {}, cache:"no-store", redirect:"error", signal:pending.signal
+    });
+    if (response.status === 401) {
+      $("failure").textContent = key ? "The server rejected the key. Try again." : "";
+      key = "";
+      statusLabel("Locked","wait");
+      if (!$("login").open) $("login").showModal();
+      $("password").focus();
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const snapshot = await response.json();
+    if (paused) return;
+    if ($("login").open) $("login").close();
+    render(snapshot);
+    statusLabel("Live");
+  } catch {
+    if (!paused) statusLabel("Reconnecting","error");
+    if ($("login").open) $("failure").textContent = "Cannot connect to the server. Try again.";
+  } finally {
+    clearTimeout(timeout);
+    pending = null;
+    if (!paused && !$("login").open) timer = setTimeout(poll,1000);
+  }
+}
+$("auth").onsubmit = event => {
+  event.preventDefault();
+  if (pending) return;
+  key = $("password").value;
+  $("password").value = "";
+  $("failure").textContent = "";
+  poll();
+};
+$("login").oncancel = () => $("pause").click();
+$("pause").onclick = () => {
+  paused = !paused;
+  const label = paused ? "Resume" : "Pause";
+  $("pause").setAttribute("aria-label",label+" updates");
+  $("pause").querySelector("span").textContent = label;
+  $("icon").setAttribute("d",paused ? "M2 1l11 6-11 6z" : "M2 1h3v12H2zM9 1h3v12H9z");
+  statusLabel(paused ? "Paused" : "Connecting","wait");
+  if (paused) { clearTimeout(timer); pending?.abort(); }
+  else poll();
+};
+poll();
+</script>
+</body>
+</html>

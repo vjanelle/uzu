@@ -30,7 +30,7 @@ impl Fairing for RequestLoggingFairing {
         request: &'r Request<'_>,
         response: &mut Response<'r>,
     ) {
-        if matches!(request.uri().path().as_str(), "/logs") {
+        if matches!(request.uri().path().as_str(), "/logs" | "/dashboard" | "/dashboard/metrics") {
             return;
         }
 

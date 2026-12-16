@@ -94,6 +94,19 @@ fn matches_cpu_reference_bf16(#[case] ab_scale: f32) {
 }
 
 #[uzu_test]
+fn decision_readout_two_rows_f32() {
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    let mut kernel = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+        &context,
+        f32::data_type(),
+        f32::data_type(),
+        f32::data_type(),
+    )
+    .expect("MatmulKernel");
+    check_case::<f32>(&context, &mut kernel, None, Case::new(Shape::new(1, 4096, 2)), 0.001);
+}
+
+#[uzu_test]
 fn b_transpose_false_bf16() {
     run_matrix::<bf16>(
         |shape| Case {

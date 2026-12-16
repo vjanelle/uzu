@@ -10,6 +10,18 @@ fn reply_config(json: &str) -> ChatReplyConfig {
 }
 
 #[test]
+fn client_model_is_a_reply_label_with_a_loaded_model_fallback() {
+    let req = request(r#"{"messages":[],"model":"provider/Client-Choice:2026[1m]"}"#);
+    let model = response_model(req.model, "local");
+    assert_eq!(model, "provider/Client-Choice:2026[1m]");
+    let chunk = chunk_json("id", &model, 0, StreamDelta::default(), None, None);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&chunk).unwrap()["model"], model);
+    for body in [r#"{"messages":[]}"#, r#"{"messages":[],"model":null}"#, r#"{"messages":[],"model":"  "}"#] {
+        assert_eq!(response_model(request(body).model, "local"), "local");
+    }
+}
+
+#[test]
 fn response_format_maps_to_grammar() {
     assert!(reply_config(r#"{"messages":[]}"#).grammar.is_none());
     assert!(reply_config(r#"{"messages":[],"response_format":{"type":"text"}}"#).grammar.is_none());

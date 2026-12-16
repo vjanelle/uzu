@@ -36,6 +36,7 @@ use crate::{
             to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
         },
         content_part::{OaiContentPart, deserialize_message_content},
+        dashboard::{Api, Dashboard},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
         request_info::RequestInfo,
         request_log::RequestLog,
@@ -88,7 +89,7 @@ pub struct OaiReplyMessage {
     pub tool_calls: Option<Vec<OaiToolCall>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<OaiMessage>,
     #[serde(default)]
@@ -123,8 +124,15 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub model: Option<String>,
+}
+
+// Client model IDs are labels only. Both reply formats use the same loaded session.
+fn response_model(
+    requested: Option<String>,
+    loaded: &str,
+) -> String {
+    requested.filter(|id| !id.trim().is_empty()).unwrap_or_else(|| loaded.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -290,7 +298,7 @@ fn merge_adjacent_system_messages(messages: impl Iterator<Item = ChatMessage>) -
     merged
 }
 
-fn append_system_content(
+pub(super) fn append_system_content(
     message: &mut ChatMessage,
     content: Vec<ChatContentBlock>,
 ) {
@@ -482,13 +490,13 @@ pub(crate) fn build_messages(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ResponseFormatError {
+pub(super) enum ResponseFormatError {
     InvalidResponseFormat(String),
     InvalidJsonSchema(String),
 }
 
 impl ResponseFormatError {
-    fn message(&self) -> String {
+    pub(super) fn message(&self) -> String {
         match self {
             ResponseFormatError::InvalidResponseFormat(detail) => {
                 format!("response_format is not a recognized object: {detail}")
@@ -538,7 +546,7 @@ fn json_schema_grammar(json_schema: &JsonSchemaFormat) -> Result<Grammar, Respon
 /// Wrong-typed values already fail JSON extraction; out-of-range numbers would
 /// otherwise reach the sampler unchecked (a huge temperature generates garbage
 /// with HTTP 200).
-fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
+pub(super) fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
     if let Some(temperature) = request.temperature
         && !(0.0..=2.0).contains(&temperature)
     {
@@ -557,7 +565,7 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
     Ok(())
 }
 
-fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
+pub(super) fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
     let token_limit = request.max_completion_tokens.or(request.max_tokens);
     let mut config = ChatReplyConfig::default().with_token_limit(token_limit);
 
@@ -776,7 +784,7 @@ fn messages_have_prefix(
 /// reasoning omitted by the client. Token-level reuse itself is decided inside
 /// the session, which falls back to a full prefill for incompatible boundaries
 /// (including truncated replies) or divergent rendered tokens.
-async fn prepare_input(
+pub(super) async fn prepare_input(
     session: &ChatSession,
     mut messages: Vec<ChatMessage>,
     prefix_cache: bool,
@@ -801,7 +809,7 @@ fn send_response(
 /// Cancels the turn and waits for it to wind down before the caller releases
 /// the session lock: a request arriving right after a cancellation must not
 /// catch the session mid-cleanup, where it rejects operations.
-async fn cancel_and_drain(stream: &ChatSessionStream) {
+pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
     stream.cancel_token().cancel();
     while stream.next().await.is_some() {}
 }
@@ -816,7 +824,7 @@ async fn run_blocking(
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
     sender: mpsc::UnboundedSender<Vec<u8>>,
-    log: RequestLog,
+    mut log: RequestLog,
 ) {
     // A blocking response writes nothing until generation finishes, and Rocket
     // only discovers a vanished client through a failed socket write, which is
@@ -840,6 +848,7 @@ async fn run_blocking(
             },
         }
     };
+    log.turn.activate();
     let input = match prepare_input(&session, messages, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
@@ -875,6 +884,9 @@ async fn run_blocking(
             ChatSessionStreamChunk::Replies {
                 replies,
             } => {
+                if let Some(reply) = replies.last() {
+                    log.turn.progress(&reply.stats);
+                }
                 final_replies = replies;
             },
             ChatSessionStreamChunk::ToolResults {
@@ -948,7 +960,7 @@ async fn run_stream(
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
     sender: mpsc::UnboundedSender<Event>,
-    log: RequestLog,
+    mut log: RequestLog,
 ) {
     // Same as the blocking path: don't start generating for a client that
     // disconnected while queued on the session.
@@ -960,6 +972,7 @@ async fn run_stream(
         },
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
+    log.turn.activate();
     let input = match prepare_input(&session, messages, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
@@ -1166,6 +1179,7 @@ async fn run_stream(
                 if let Some(reason) = &reply.finish_reason {
                     finish_reason = map_finish_reason(reason);
                 }
+                log.turn.progress(&reply.stats);
                 final_stats = Some(reply.stats.clone());
                 final_text = text;
                 final_had_candidates = reply
@@ -1249,6 +1263,7 @@ pub async fn handle_chat_completions(
     body: Data<'_>,
     state: &State<ServerState>,
     chat: &State<ChatState>,
+    dashboard: &State<Dashboard>,
     request_info: &RequestInfo,
     content_type: &ContentType,
 ) -> ChatCompletionResult {
@@ -1280,24 +1295,16 @@ pub async fn handle_chat_completions(
         },
     };
 
-    let model = state.model_name.clone();
     let created = request_info.created_at;
     let is_stream = request.stream.unwrap_or(false);
-    let log = RequestLog::start(
-        is_stream,
-        request.messages.len(),
-        request.tools.as_ref().map_or(0, Vec::len),
-        request.reasoning_effort.as_ref().and_then(serde_json::Value::as_str).or(Some("unspecified")),
-    );
-
     if let Err((param, message)) = validate_sampling(&request) {
-        log.fail(&message);
+        tracing::info!("rejected: {message}");
         return invalid_request_response(param, "out_of_range", message);
     }
     let config = match build_reply_config(&request) {
         Ok(config) => config,
         Err(error) => {
-            log.fail(&error.message());
+            tracing::info!("rejected: {}", error.message());
             return invalid_request_response("response_format", error.code(), error.message());
         },
     };
@@ -1307,14 +1314,23 @@ pub async fn handle_chat_completions(
             let param = error.param();
             let code = error.code();
             let detail = error.into_detail();
-            log.fail(&detail);
+            tracing::info!("rejected: {detail}");
             return invalid_request_response(param, code, detail);
         },
     };
 
+    let log = RequestLog::start(
+        dashboard.queue(Api::OpenAI),
+        is_stream,
+        request.messages.len(),
+        request.tools.as_ref().map_or(0, Vec::len),
+        request.reasoning_effort.as_ref().and_then(serde_json::Value::as_str).or(Some("unspecified")),
+    );
+
     // The parser keeps every argument the text the model wrote; the declared
     // schemas restore the types when replies cross back into the OpenAI wire format.
     let parameter_types = tool_parameter_types(request.tools.as_deref());
+    let model = response_model(request.model, &state.model_name);
 
     let id = request_info.id.as_str().to_owned();
     if is_stream {

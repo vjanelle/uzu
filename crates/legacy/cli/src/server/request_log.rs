@@ -1,15 +1,16 @@
-use std::time::Instant;
-
 use uzu::types::session::chat::ChatReplyStats;
+
+use super::dashboard::Turn;
 
 /// Per-request tracing: one event when the request arrives, one when it ends,
 /// correlated by a short tag derived from the request id.
 pub struct RequestLog {
-    started: Instant,
+    pub turn: Turn,
 }
 
 impl RequestLog {
     pub fn start(
+        turn: Turn,
         stream: bool,
         messages: usize,
         tools: usize,
@@ -26,18 +27,17 @@ impl RequestLog {
             reasoning_effort.unwrap_or("default"),
         );
         Self {
-            started: Instant::now(),
+            turn,
         }
     }
 
     pub fn finish(
-        &self,
+        self,
         finish_reason: &str,
         stats: Option<&ChatReplyStats>,
         notes: Vec<String>,
     ) {
-        let mut parts =
-            vec![format!("completed in {:.2}s, finish={finish_reason}", self.started.elapsed().as_secs_f64())];
+        let mut parts = vec![format!("completed in {:.2}s, finish={finish_reason}", self.turn.seconds())];
         if let Some(stats) = stats {
             let cached = stats.tokens_count_input_cached.unwrap_or(0);
             let prefilled = stats.tokens_count_input.unwrap_or(0);
@@ -64,6 +64,7 @@ impl RequestLog {
                 ));
             }
         }
+        self.turn.finish(stats);
         parts.extend(notes);
         tracing::info!("{}", parts.join(", "));
     }
@@ -72,6 +73,6 @@ impl RequestLog {
         &self,
         error: &str,
     ) {
-        tracing::info!("failed in {:.2}s: {error}", self.started.elapsed().as_secs_f64());
+        tracing::info!("failed in {:.2}s: {error}", self.turn.seconds());
     }
 }

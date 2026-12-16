@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
         kernel::{ShortConvDecodeKernel, ShortConvPackKernel, ShortConvPrefillKernel, ShortConvTrieKernel},
     },
     config::token_mixer::short_conv::ShortConvConfig,
@@ -207,7 +207,7 @@ impl<B: Backend> ShortConv<B> {
         &self,
         in_projected: impl BufferRef<Backend = B>,
         batch_dim: u32,
-        state: &mut ShortConvState<B>,
+        state: impl BufferMut<Backend = B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let state_stride = self.kernel_size - 1;
@@ -215,7 +215,7 @@ impl<B: Backend> ShortConv<B> {
 
         let mut padded = command_buffer.allocate_scratch_for_shape(&[padded_rows, self.hidden_dim], self.data_type)?;
         self.short_conv_pack.encode(
-            &state.conv_state,
+            state.as_ref(),
             in_projected,
             &mut padded,
             state_stride,
@@ -233,7 +233,7 @@ impl<B: Backend> ShortConv<B> {
             &self.conv_weight,
             self.conv_bias.as_ref(),
             &mut conv_output,
-            &mut state.conv_state,
+            state,
             batch_dim,
             self.kernel_size,
             self.hidden_dim * 3,
@@ -312,7 +312,19 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         };
         let command_buffer = &mut *command_buffer.debug_group("short conv");
 
-        let state = state.expect("short conv requires state");
+        let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let Some(state) = state else {
+            // A decision evaluates a complete prompt with no history. Never share taps between questions.
+            assert!(batch_dim.is_flat(), "stateless short conv requires sequential token order");
+            let mut taps = command_buffer
+                .allocate_scratch_for_shape(&[self.kernel_size - 1, self.hidden_dim], self.data_type)
+                .map_err(MixerEncodeError::Backend)?;
+            command_buffer.encode_fill(&mut taps, 0);
+            let output = self
+                .encode_prefill_conv(&in_projected, batch_dim.size(), &mut taps, command_buffer)
+                .map_err(MixerEncodeError::Backend)?;
+            return Ok(self.out_projection.encode(output, batch_dim.size(), command_buffer)?);
+        };
         let state = state.downcast::<ShortConvState<B>>().expect("incorrect type of short conv state");
         let MaybeMut::Mut(state) = state else {
             panic!("incorrect state access for short conv state");
@@ -325,13 +337,11 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
             state.is_empty = false;
         }
 
-        let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
-
         let conv_output = if batch_dim.full_accept() {
             let conv_output = if batch_dim.size() == 1 {
                 self.encode_decode_conv(&in_projected, state, command_buffer).map_err(MixerEncodeError::Backend)?
             } else {
-                self.encode_prefill_conv(&in_projected, batch_dim.size(), state, command_buffer)
+                self.encode_prefill_conv(&in_projected, batch_dim.size(), &mut state.conv_state, command_buffer)
                     .map_err(MixerEncodeError::Backend)?
             };
             state.suffix_state = Some(ShortConvStateSuffixStatus::Flat {

@@ -74,7 +74,7 @@ impl<B: Backend> Decision<B> {
         let readout_spec = readout_tree.metadata("spec")?;
         let readout = LinearMatmul::load(
             model_dim,
-            config.decision.codes.len() as u32,
+            config.decision.readout_rows() as u32,
             output_data_type,
             output_data_type,
             output_data_type,

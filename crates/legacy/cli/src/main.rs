@@ -38,6 +38,15 @@ enum Commands {
         /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
         #[arg(long, value_name = "MODEL")]
         model: String,
+        /// Local chat or decision model for Claude Code auto mode. Repeat --model's value to share weights.
+        #[arg(long)]
+        permission_model: Option<String>,
+        /// Also check Bash risk with a native Yannelli directory or a GGUF with questions.json.
+        #[arg(long, requires = "permission_model", value_name = "DIR_OR_GGUF")]
+        command_risk_model: Option<std::path::PathBuf>,
+        /// Let native or ONNX Momonga Guard Base flag unsafe calls. Only the permission model can approve them.
+        #[arg(long, requires = "permission_model", value_name = "DIR")]
+        momonga_model: Option<std::path::PathBuf>,
         #[arg(long, default_value_t = 8000)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -85,6 +94,9 @@ async fn run(cli: Cli) -> Result<()> {
             host,
             prefix_cache,
             no_prefix_cache,
+            permission_model,
+            command_risk_model,
+            momonga_model,
             verbose_file_log,
             measure_energy,
         }) => {
@@ -95,6 +107,9 @@ async fn run(cli: Cli) -> Result<()> {
                 prefix_cache || !no_prefix_cache,
                 verbose_file_log,
                 cli.seed,
+                permission_model,
+                command_risk_model,
+                momonga_model,
                 measure_energy,
             )
             .await?

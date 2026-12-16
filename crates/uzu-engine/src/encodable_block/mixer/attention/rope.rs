@@ -45,7 +45,9 @@ impl<B: Backend> RoPE<B> {
         assert!(head_dim > 0 && head_dim.is_multiple_of(2), "RoPE head_dim must be positive and even");
         let half_dim = head_dim / 2;
         let scale = match rope_config {
-            AnyRoPEConfig::YARNRoPEConfig(config) => 0.1 * config.scaling_factor.ln() + 1.0,
+            AnyRoPEConfig::YARNRoPEConfig(config) => {
+                config.attention_factor.unwrap_or_else(|| 0.1 * config.scaling_factor.ln() + 1.0)
+            },
             AnyRoPEConfig::LongRoPEConfig(config) if config.scaling_factor > 1.0 => {
                 (1.0 + config.scaling_factor.ln() / (config.original_context_length as f32).ln()).sqrt()
             },

@@ -41,6 +41,18 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    /// Render a fresh prompt without appending it to the live conversation.
+    pub fn count_input_tokens(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<usize, Error> {
+        match self {
+            Self::Hanashi(inner) => Ok(inner.count_input_tokens(messages)?),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(inner) => Ok(inner.prompt_tokens(messages, true)?.len()),
+        }
+    }
+
     pub fn grammar_trigger(&self) -> Option<&str> {
         dispatch!(infallible self, grammar_trigger)
     }

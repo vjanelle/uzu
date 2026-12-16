@@ -133,6 +133,17 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    /// Count the rendered input without running inference or modifying the prefix cache.
+    pub async fn count_input_tokens(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Result<usize, ChatSessionError> {
+        match &mut *self.instance.lock().await {
+            Instance::Token(session) => session.count_input_tokens(messages),
+            Instance::Message(_) => Err(ChatSessionError::UnsupportedModel {}),
+        }
+    }
+
     pub async fn new(
         backend: Arc<dyn Backend>,
         config: ChatConfig,

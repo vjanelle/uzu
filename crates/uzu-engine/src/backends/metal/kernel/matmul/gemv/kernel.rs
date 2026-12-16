@@ -107,7 +107,9 @@ impl GemvSpecialization {
         if bits == 2 && gemm_b_layout == GemmBLayout::MxuTiled && !shape.gathered {
             return None;
         }
-        if !is_quant && (shape.n < DEFAULT_RESULTS_PER_SIMDGROUP || shape.m > GEMV_MAX_BATCH) {
+        // A single input uses one result per SIMD group, including two-label
+        // F32 decision heads. Metal has no F32 GEMM fallback.
+        if !is_quant && ((shape.m != 1 && shape.n < DEFAULT_RESULTS_PER_SIMDGROUP) || shape.m > GEMV_MAX_BATCH) {
             return None;
         }
         let block_size = if !is_quant {

@@ -203,6 +203,15 @@ impl EncodingTrait for HanashiEncodingImpl {
 }
 
 impl HanashiEncodingImpl {
+    pub(super) fn count_input_tokens(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<usize, Error> {
+        let messages = self.fill_default_content(messages)?;
+        let (text, sentinel) = self.render_messages(&messages, true, None)?;
+        Ok(self.tokenize_rendered(&text, sentinel.as_deref())?.len())
+    }
+
     fn render_messages(
         &mut self,
         messages: &[ChatMessage],

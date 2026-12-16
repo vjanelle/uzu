@@ -130,6 +130,13 @@ impl Session {
         })
     }
 
+    pub(super) fn count_input_tokens(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<usize, ChatSessionError> {
+        self.encoding.count_input_tokens(messages).map_err(ChatSessionError::backend)
+    }
+
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
         self.prefix_valid = false;
         self.encoding.reset().map_err(ChatSessionError::backend)?;

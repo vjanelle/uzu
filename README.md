@@ -54,7 +54,7 @@ If the model is not downloaded yet, `mirai` starts downloading it automatically.
 <summary><b>Server</b></summary>
 <blockquote>
 
-`mirai server` runs an OpenAI-compatible HTTP server:
+`mirai server` accepts OpenAI chat completions and Anthropic Messages requests. Start a chat server with this command.
 
 ```bash
 mirai server --model trymirai/Qwen3.8-27B-M
@@ -71,6 +71,10 @@ It exposes the following endpoints, available both at the root and under `/v1`:
 - `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
 - `GET /v1/models` — lists the loaded model.
 
+OpenAI and Anthropic chat requests accept any nonempty model ID. Replies and streaming events use the ID from the request.
+If an OpenAI request omits the ID or leaves it blank, the reply uses the loaded model name.
+The server always runs the model you selected at startup.
+
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
@@ -82,6 +86,262 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
+
+### Live dashboard
+
+Open [the dashboard](http://127.0.0.1:8000/dashboard) after you start the chat server.
+If you change the host or port, use the dashboard URL from the server log.
+
+The dashboard updates once a second. Select a metric to see its history.
+Use the arrow keys on the chart to inspect a request.
+The cache hit rate is the percentage of input tokens that the server reused for that request.
+The runtime panel shows peak memory and accepted tokens per decode pass when the model reports them.
+Add `--measure-energy` to the server command to collect energy readings on supported devices.
+
+The server keeps the last 120 completed chat requests and 120 permission checks in memory.
+The counters and history reset when the server restarts.
+With `--permission-model`, each check shows the verdict and review time. Decision models also report a probability.
+The dashboard excludes prompts, replies, and tool arguments.
+
+If you set `MIRAI_SERVER_API_KEY`, enter the key in the dashboard.
+The page keeps the key in memory until you reload or close the tab.
+The static page is public. The server checks the key on `GET /dashboard/metrics` and all inference routes.
+
+### Claude Code
+
+The chat server accepts Anthropic Messages requests at `POST /v1/messages` and `POST /v1/messages/count_tokens`.
+It supports JSON and streaming replies, system prompts, base64 images, client tools, and tool results.
+Claude Code runs the tools, including `WebFetch` and Bash, on the client machine. Uzu returns the proposed call and its permission verdict.
+
+Use the same local Qwen4 model for chat and permission checks to share the weights.
+Mirai uses separate sessions and resets the review session before each check. The reviewer cannot run tools.
+
+```bash
+mirai server --model trymirai/Qwen4-35B-A3B-M --permission-model trymirai/Qwen4-35B-A3B-M
+```
+
+You can also use local directories for both models. A local chat directory needs its Mirai `encoding.json`.
+For this Qwen4 checkpoint, the file contains `{"type":"hanashi","name":"qwen4"}`.
+
+In another terminal, start Claude Code with the local endpoint. Use the same key in both terminals if you enable authentication.
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8000 \
+ANTHROPIC_API_KEY="${MIRAI_SERVER_API_KEY:-local}" \
+CLAUDE_CODE_AUTO_MODE_SERVER=1 \
+ENABLE_TOOL_SEARCH=false \
+claude --model claude-sonnet-4-6 --permission-mode auto
+```
+
+Set `MIRAI_SERVER_API_KEY` before you start the server to require `x-api-key` or `Authorization: Bearer` on API routes.
+By default, the server accepts requests without credentials. Keep it on loopback unless you provide secure transport and access controls.
+
+In auto mode, Claude Code can request a `dangerous_tool_use` check in `safeguards`.
+The local permission model checks each proposed call against the latest user instruction and the client's classifier context.
+Mirai excludes separate Claude Code reminders and local command output from the user instruction.
+After a successful Skill launch, Mirai excludes the skill text from the permission check. The chat model still receives it.
+For a standalone `resume`, `continue`, `keep going`, `go ahead`, `proceed`, `do that`, `retry`, or `retry again`, Mirai uses the preceding instruction.
+Mirai stops at a `/clear` command.
+Mirai searches only the messages in the current request. A new restriction or cancellation replaces the earlier instruction.
+Mirai returns `safeguard_results` by tool ID in the response or the final `message_delta.delta`.
+The chat reviewer can approve ordinary task-related writes and edits under `/tmp`, including subdirectories outside the project.
+Read-only instructions, client rules, and additional checks still apply. A temporary path alone cannot authorize a shell command.
+Mirai uses a JSON schema to constrain the chat reviewer to a `YES` or `NO` verdict and a short reason.
+A `NO` returns `flagged` with the reason. Invalid or incomplete replies cannot grant approval.
+A decision model such as D3 or Nemotron must score at least 0.99 for approval.
+Lower scores return `flagged`. Scores above 0.5 and below 0.99 include the score and threshold.
+The server returns `not_flagged` only when the permission model approves and no additional check blocks the call.
+Claude Code can list these blocks under **Recently blocked** in `/permissions`.
+Timeouts, failures, and unsupported review contexts return `unavailable`.
+Without `--permission-model`, the server reports `unsupported`. Claude Code controls the final permission decision.
+
+During permission review, Uzu refuses direct GitHub fetches and tells Claude Code to use the GitHub CLI (`gh`) on the client.
+This check covers `WebFetch` and literal targets on `github.com`, `githubusercontent.com`, and their subdomains in common Bash download commands such as `curl`, `wget`, and `git clone`.
+Qwen4 reviews scripts and indirect URLs. The server cannot observe runtime redirects or shell expansion.
+Qwen4 can approve `gh auth status` and relevant `gh api` reads. The reviewer checks each proposed command for other effects and token disclosure.
+
+These thresholds are heuristics. A model can make mistakes. Keep Claude Code’s permission rules active.
+For manual review, omit `--permission-model` and use `--permission-mode manual`.
+The server does not implement hosted Anthropic tools, signed thinking blocks, custom stop sequences, or separate rechecks of edited calls.
+
+#### Local refusal history
+
+With `--permission-model`, Mirai stores the latest 10,000 `flagged` and `unavailable` checks in `~/.cache/uzu/refusals.sqlite3`.
+Each row represents one proposed tool call. Use the time and request number to find the corresponding dashboard entry.
+The database records the tool category, decision reason, scores, errors, skipped checks, input sizes, and review time.
+It also records continuation counts, previous refusal counts, and Bash effect categories when available.
+The server upgrades the database on startup. Earlier rows keep their summaries. Older servers can still write summaries.
+
+**Privacy warning.** `./runme.sh` enables full refusal logging. The database can contain secrets in plain text.
+It stores the entire JSON request, including conversation history, file contents, images, and tool results.
+It also stores each refused tool call, the permission model input when available, and the verdict sent to the client.
+The existing `d3_state_json` column stores the review input for both model types. Chat verdicts leave `d3_safe` empty.
+HTTP headers stay out of SQLite. The dashboard and HTTP routes do not expose these payloads.
+On Unix, only the file owner can read or write the database.
+Mirai discards older payloads when their total size exceeds 512 MiB. It keeps the newest request intact.
+The server retains the summaries separately. A database error leaves the permission decision unchanged.
+
+Use `MIRAI_LOG_REFUSAL_PAYLOADS=0 ./runme.sh` to log only summaries.
+If you start the CLI directly, set `MIRAI_LOG_REFUSAL_PAYLOADS=1` to enable full logging.
+
+To inspect the latest checks, run this command.
+
+```bash
+sqlite3 -readonly -header -column ~/.cache/uzu/refusals.sqlite3 "
+  SELECT datetime(at_ms / 1000, 'unixepoch', 'localtime') AS time,
+         id, request, tool, file_path, outcome, reason, round(d3_safe, 4) AS d3,
+         round(momonga_safe, 4) AS momonga, momonga_reason
+  FROM refusal_log ORDER BY id DESC LIMIT 20;"
+```
+
+To inspect one refusal, replace `42` with the row ID. Treat the output as private.
+
+```bash
+sqlite3 -readonly -json ~/.cache/uzu/refusals.sqlite3 "
+  SELECT request_json, tool_call_json, d3_state_json, verdict_json
+  FROM refusal_log WHERE id = 42;" | jq '.[0] | map_values(fromjson?)'
+```
+
+#### Bash syntax and possible effects
+
+With `--permission-model`, Mirai parses Bash proposals with [Tree-sitter Bash](https://github.com/tree-sitter/tree-sitter-bash) before the model review.
+Mirai never runs the proposed command.
+The permission model receives the original call and a `bash_analysis` field.
+This field contains a compact syntax tree, the command count, and descriptions of possible effects.
+
+For example, `ls | grep txt > report` has two commands.
+The pipe sends output from `ls` to `grep`. The redirect can create or overwrite `report`.
+Mirai recognizes a literal `2>/dev/null` as a redirect that discards standard error.
+For simple sequences of directory listings, Git status checks, one-line Git logs, and literal separators, Mirai identifies the scope as read-only workspace inspection.
+Every command and redirect must match. The permission model still checks the full request.
+In `echo 'ls | grep txt > report'`, the quoted text is one argument.
+The dashboard shows only the count and fixed descriptions. It excludes the tree, command text, and paths.
+
+The tree preserves simple options and common Git arguments. Mirai distinguishes Git cleanup previews from operations that can permanently delete files.
+The descriptions cover common operations such as deletion, permission changes, network transfers, and nested execution.
+Mirai also looks for local manual entries for up to eight commands. It sends the command description and up to five matching option descriptions to the permission model.
+This lookup works for commands without a built-in rule. For example, the manual for `sed` can explain that `-i` edits files in place.
+Mirai reads sections 1 and 8 under `/usr/share/man`. On macOS it also checks the Command Line Tools and Xcode manuals.
+It ignores `MANPATH` and project directories. It never runs the program or a manual formatter to inspect an option.
+
+Manual excerpts are optional evidence. A manual can be missing or describe a different version.
+The parser can misinterpret grouped options or arguments that look like options. The dashboard excludes manual excerpts.
+Static analysis cannot predict all effects of scripts, aliases, or runtime values. The model must still check the full call.
+The optional Momonga and Yannelli models receive their usual inputs.
+
+Mirai returns `unavailable` if parsing fails, times out, or finds no supported command.
+The parser requires simple literal command names. A variable such as `$program` in that position requires manual review.
+Mirai rejects trees deeper than 64 levels or larger than 4 KiB in compact form.
+The complete review input, including the tree, must fit in 64 KiB. Mirai does not truncate the command.
+
+#### Optional native permission models
+
+Uzu can run Momonga Guard Base and Yannelli CLI Command Risk v1.5 in the same process as Qwen4.
+Use `hf` and `uv` once to convert the original BF16 checkpoints. Run these commands from the repository root.
+
+```bash
+models="$HOME/.cache/uzu/models"
+hf download yuu1ch13/momonga-guard-base model.safetensors tokenizer.json config.json calibration.json LICENSE \
+  --revision fdc56cf85e420b07220788d33aa4987463adbdc9 --local-dir "$models/yuu1ch13/momonga-guard-base"
+hf download yannelli/d1-3b-cli-command-risk-v1.5 model.safetensors tokenizer.json config.json questions.json temperatures.json LICENSE \
+  --revision a47d075facca077ef7afc3e45dddcc7a105dd14c --local-dir "$models/yannelli/d1-3b-cli-command-risk-v1.5"
+uv run --python 3.13 scripts/convert_permission_models.py "$models"
+```
+
+The converter checks the weight hashes and writes new directories with the suffix `-uzu`. It skips existing directories.
+The two exports use about 5.6 GiB. Yannelli uses only the text layers and the yes/no output rows.
+Uzu uses the BF16 calibration temperature for Momonga and the raw yes/no scores for Yannelli.
+
+Run `./runme.sh` with Qwen4 under `~/.cache/uzu/models/trymirai/`. To select D3, run `MIRAI_PERMISSION_MODEL="$HOME/.cache/uzu/models/trymirai/d3-flash-M" ./runme.sh`.
+By default, the launcher uses Qwen4 and Tree-sitter Bash. It does not load Momonga or Yannelli.
+To enable both additional checks, use these options with `mirai server`.
+
+```bash
+--permission-model "$models/trymirai/Qwen4-35B-A3B-M" \
+  --momonga-model "$models/yuu1ch13/momonga-guard-base-uzu" \
+  --command-risk-model "$models/yannelli/d1-3b-cli-command-risk-v1.5-uzu"
+```
+
+#### Optional NVIDIA Nemotron 3.5 Decision 8B
+
+The launcher uses Qwen4 by default. To try [Nemotron](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16), download and convert the checkpoint once.
+Allow about 32 GiB for both copies. The native export supports one yes/no question per check and up to 16,384 tokens per prompt.
+Longer prompts require additional attention scaling that this export does not support.
+
+```bash
+models="$HOME/.cache/uzu/models"
+repo=nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
+hf download "$repo" --revision 23d5cfcfa6df559b92b1d4be81c7d980055f829e --local-dir "$models/$repo"
+uv run --python 3.13 scripts/convert_permission_models.py "$models" --nemotron
+MIRAI_PERMISSION_MODEL="$models/$repo-uzu" ./runme.sh
+```
+
+Run `./runme.sh` without the override to use Qwen4 again.
+
+#### Additional safety check with Momonga
+
+Add [Momonga Guard Base](https://huggingface.co/yuu1ch13/momonga-guard-base) to flag unsafe calls.
+For the optional INT8 ONNX version, Mirai runs a local Python process on the CPU.
+The following commands use `hf` and `uv`.
+
+```bash
+guard_dir="$HOME/.cache/uzu/models/yuu1ch13/momonga-guard-base"
+guard_env="$HOME/.cache/mirai/momonga-venv"
+hf download yuu1ch13/momonga-guard-base onnx/model_int8.onnx tokenizer.json \
+  tokenizer_config.json calibration.json config.json README.md LICENSE --local-dir "$guard_dir"
+uv venv --python 3.13 "$guard_env"
+uv pip install --python "$guard_env/bin/python" --only-binary :all: \
+  tokenizers==0.22.2 numpy==2.5.5 onnxruntime==1.32.0
+export MIRAI_MOMONGA_PYTHON="$guard_env/bin/python"
+mirai server --model trymirai/Qwen4-35B-A3B-M \
+  --permission-model trymirai/d3-flash-M \
+  --momonga-model "$guard_dir"
+```
+
+The ONNX worker uses `python3` by default. Set `MIRAI_MOMONGA_PYTHON` to select a different executable.
+You can also use `--command-risk-model` with these options.
+
+Momonga can flag a call if its safe probability is 50% or lower.
+A higher Momonga score cannot grant permission.
+Mirai runs the checks in parallel. The dashboard shows the verdict in the main row and the additional scores below it.
+
+Momonga receives the same user instruction as the permission model, the workspace path, the tool name, the full arguments, and a generated summary and review reason.
+It checks Bash, Read, Write, Edit, Grep, and Glob in eligible local sessions.
+Mirai skips Momonga for web tools, custom permission rules, previous refusals, and file paths outside the workspace.
+It also skips Momonga if the formatted input exceeds 1,024 tokens. The permission model still receives the full review request.
+Mirai returns `unavailable` if the serialized review request exceeds 64 KiB.
+
+If the Momonga worker fails, affected calls cannot receive approval. Restart the server to restore the worker.
+Omit `--momonga-model` to disable this check.
+
+#### Bash command risk
+
+On Unix, you can also use the GGUF version of [Yannelli CLI Command Risk v1.5](https://huggingface.co/yannelli/cli-command-risk-v1.5-GGUF) to the permission model.
+Use a local `llama-server` that supports Unix sockets and `/v1/systemone`.
+Set `MIRAI_LLAMA_SERVER` to its executable path if it is outside `PATH`.
+Download the Q8_0 file and the matching questions. Keep both files in the same directory.
+
+```bash
+risk_dir="$HOME/.cache/uzu/models/yannelli/cli-command-risk-v1.5-GGUF"
+hf download yannelli/cli-command-risk-v1.5-GGUF d1-3b-cli-command-risk-Q8_0.gguf questions.json LICENSE --local-dir "$risk_dir"
+mirai server --model trymirai/Qwen4-35B-A3B-M \
+  --permission-model trymirai/d3-flash-M \
+  --command-risk-model "$risk_dir/d1-3b-cli-command-risk-Q8_0.gguf"
+```
+
+The GGUF version uses a private worker. Both versions receive only the Bash command, shell name, and two questions.
+Yannelli scores the command without running it. The permission model still checks authorization for every tool.
+A risk score of at least 50% flags the command. A review score of at least 50% requires human review unless a model already flagged the command.
+There is one exception for chat reviewers. If the reviewer approves a single project file removal, the dashboard shows the Yannelli scores as advisory.
+This applies only to a standalone `rm` or `unlink` with one simple relative path, without options, hidden components, expansions or redirects.
+The client must report the primary project root as its current directory and its resolved path, with no custom rules or delegated task.
+The server checks path syntax only. The client must enforce filesystem boundaries, including symlinks.
+Momonga can still veto the call. Decision models retain the original Yannelli thresholds.
+A failed check cannot grant permission. Mirai declines to score a command if its serialized state exceeds 3,500 bytes.
+
+The dashboard shows the permission verdict and the two Bash scores separately.
+`Uncertain` indicates an intermediate permission score. `Review` indicates that the Bash classifier requested human review.
+Both return `flagged` with a request for manual review. The command model uses the [LFM Open License](https://huggingface.co/yannelli/cli-command-risk-v1.5-GGUF/blob/main/LICENSE).
 
 ### Decision models
 

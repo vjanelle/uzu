@@ -7,4 +7,7 @@ pub struct YARNRoPEConfig {
     pub beta_fast: f32,
     pub beta_slow: f32,
     pub truncate: bool,
+    /// Override the default YaRN multiplier when the checkpoint normalizes it.
+    #[serde(default)]
+    pub attention_factor: Option<f32>,
 }

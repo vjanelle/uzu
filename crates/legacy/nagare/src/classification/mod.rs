@@ -46,6 +46,17 @@ pub struct ClassificationSession {
 }
 
 impl ClassificationSession {
+    pub async fn count_input_tokens(
+        &self,
+        input: &[ClassificationMessage],
+    ) -> Result<usize, ClassificationSessionError> {
+        self.holder.lock().await.encoding.encode(input).map(|tokens| tokens.len()).map_err(|err| {
+            ClassificationSessionError::Backend {
+                message: err.to_string(),
+            }
+        })
+    }
+
     pub async fn new(
         backend: Arc<dyn Backend>,
         model: Model,

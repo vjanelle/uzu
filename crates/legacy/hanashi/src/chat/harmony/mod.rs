@@ -72,6 +72,19 @@ pub struct HarmonyEncodingImpl {
 }
 
 impl HarmonyEncodingImpl {
+    pub(super) fn prompt_tokens(
+        &self,
+        messages: &[ChatMessage],
+        is_initial: bool,
+    ) -> Result<Vec<TokenId>, Error> {
+        let conversation = HarmonyConversation::from_messages(bridge_messages_to_harmony(messages, is_initial)?);
+        let token_ids = self
+            .encoding
+            .render_conversation_for_completion(&conversation, HarmonyRole::Assistant, None)
+            .map_err(|_| Error::UnableToRenderConversation)?;
+        canonicalize_tool_call_headers(&self.encoding, token_ids, &self.special_tokens)
+    }
+
     pub fn grammar_trigger(&self) -> Option<&str> {
         Some("<|channel|>final<|message|>")
     }
@@ -143,12 +156,7 @@ impl EncodingTrait for HarmonyEncodingImpl {
             .map_err(|_| Error::UnableToLoadEncoding)?;
         self.header_buffer = Some(Vec::new());
 
-        let conversation = HarmonyConversation::from_messages(bridge_messages_to_harmony(&messages, is_initial)?);
-        let token_ids = self
-            .encoding
-            .render_conversation_for_completion(&conversation, HarmonyRole::Assistant, None)
-            .map_err(|_| Error::UnableToRenderConversation)?;
-        let token_ids = canonicalize_tool_call_headers(&self.encoding, token_ids, &self.special_tokens)?;
+        let token_ids = self.prompt_tokens(&messages, is_initial)?;
         for token_id in token_ids {
             let token = resolve_token(&self.encoding, token_id)?;
             self.state.tokens.push(token);

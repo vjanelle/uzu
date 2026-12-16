@@ -1,4 +1,6 @@
+pub mod anthropic;
 mod content_part;
+mod dashboard;
 mod error;
 mod log;
 mod request_info;
