@@ -48,7 +48,10 @@ impl Header {
         &self,
         len: u64,
     ) -> io::Result<u64> {
-        if self.message_count == 0 || self.state_len == 0 || self.metadata_len.checked_add(self.state_len) != Some(len)
+        if self.message_count == 0
+            || self.metadata_len == 0
+            || self.state_len == 0
+            || self.metadata_len.checked_add(self.state_len) != Some(len)
         {
             return Err(invalid());
         }

@@ -372,3 +372,77 @@ fn disk_cache_rename_never_overwrites_a_destination() {
     assert_eq!(store.stats().entries, 1);
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
+
+#[test]
+fn disk_cache_failed_unlink_blocks_another_save() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let id = put(&store, 1);
+    let size = store.stats().bytes;
+    drop(store);
+    let store = DiskStore::open_for_test(&root, 2 * size, KEY).unwrap();
+    let failed = store.put(&header(2, 2), 2, |out| {
+        out.write_all(&[2, 2])?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+        Err(io::ErrorKind::Interrupted.into())
+    });
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert!(store.put(&header(3, 2), 2, |out| out.write_all(&[3, 3])).is_err());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(read(&store, id).unwrap(), [1, 1]);
+    drop(store);
+    let store = DiskStore::open_for_test(&root, 2 * size, KEY).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    put(&store, 3);
+    assert_eq!(store.stats().bytes, 2 * size);
+    assert_eq!(read(&store, id).unwrap(), [1, 1]);
+}
+
+#[test]
+fn disk_cache_missing_section_fails_before_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let id = put(&store, 1);
+    let size = store.stats().bytes;
+    drop(store);
+    let store = DiskStore::open_for_test(&root, size, KEY).unwrap();
+    for (metadata_len, state_len) in [(0, 2), (2, 0)] {
+        let invalid = Header {
+            metadata_len,
+            state_len,
+            ..header(2, 2)
+        };
+        let result = store.put(&invalid, 2, |out| out.write_all(&[2, 2]));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(store.stats().evictions, 0);
+        assert_eq!(read(&store, id).unwrap(), [1, 1]);
+    }
+}
+
+#[test]
+fn disk_cache_skips_authenticated_header_without_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let id = put(&store, 1);
+    drop(store);
+    let other = [13; 32];
+    let mut file = File::options().create_new(true).write(true).mode(0o600).open(path(&root, other)).unwrap();
+    let invalid = Header {
+        metadata_len: 0,
+        state_len: 2,
+        ..header(2, 2)
+    };
+    let key = blake3::derive_key("uzu prefix-cache v1 encryption", &KEY);
+    super::record::seal(&mut file, &key, other, &invalid, |out| out.write_all(&[2, 2])).unwrap();
+    drop(file);
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    assert!(store.try_pin(other).is_none());
+    assert_eq!(store.headers().len(), 1);
+    assert_eq!(read(&store, id).unwrap(), [1, 1]);
+}

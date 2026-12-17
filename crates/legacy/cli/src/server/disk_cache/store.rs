@@ -119,7 +119,9 @@ pub struct DiskStore {
     shared: Arc<Shared>,
     encryption: Id,
     lookup: Id,
-    writer: Mutex<()>,
+    // Keep writes disabled after a failed cleanup until startup accounts for
+    // every file again. The reader can still use committed records.
+    writer: Mutex<bool>,
     #[cfg(test)]
     free: Option<u64>,
 }
@@ -195,7 +197,7 @@ impl DiskStore {
             }),
             encryption,
             lookup,
-            writer: Mutex::new(()),
+            writer: Mutex::new(false),
             #[cfg(test)]
             free: None,
         };
@@ -261,11 +263,14 @@ impl DiskStore {
         len: u64,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
-        let _writer = self.writer.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut cleanup_failed = self.writer.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if *cleanup_failed {
+            return Err(io::Error::other("Cache cleanup required"));
+        }
         let bytes = header.encoded_len(len)?;
         let id = record::random_id()?;
         self.reserve(bytes)?;
-        let mut temp = self.shared.dir.temporary(id)?;
+        let mut temp = self.shared.dir.temporary(id, &mut cleanup_failed)?;
         record::seal(&mut temp.file, &self.encryption, id, header, write)?;
         let meta = temp.file.metadata()?;
         if meta.len() != bytes {

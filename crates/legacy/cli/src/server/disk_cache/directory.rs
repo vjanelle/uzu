@@ -135,10 +135,11 @@ impl Directory {
         Ok(())
     }
 
-    pub fn temporary(
-        &self,
+    pub fn temporary<'a>(
+        &'a self,
         id: Id,
-    ) -> io::Result<Temporary<'_>> {
+        cleanup_failed: &'a mut bool,
+    ) -> io::Result<Temporary<'a>> {
         let filename = name(id, "tmp");
         let file = self.open(&filename, true)?;
         Ok(Temporary {
@@ -146,6 +147,7 @@ impl Directory {
             file,
             filename,
             id,
+            cleanup_failed,
         })
     }
 }
@@ -155,6 +157,7 @@ pub(super) struct Temporary<'a> {
     pub file: File,
     filename: String,
     id: Id,
+    cleanup_failed: &'a mut bool,
 }
 
 impl Temporary<'_> {
@@ -184,8 +187,9 @@ impl Temporary<'_> {
 
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
-        if !self.filename.is_empty() && self.verify_name().is_ok() {
-            let _ = unlinkat(self.dir, &self.filename, AtFlags::empty());
+        if !self.filename.is_empty() {
+            *self.cleanup_failed =
+                self.verify_name().is_err() || unlinkat(self.dir, &self.filename, AtFlags::empty()).is_err();
         }
     }
 }
