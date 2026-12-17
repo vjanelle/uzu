@@ -71,7 +71,16 @@ impl DiskCache {
         pool: &mut Arc<Pool<ChatSlot>>,
     ) {
         let disk = self.clone();
-        Arc::get_mut(pool).expect("attach before admission").on_evict(move |slot, bytes| disk.try_save(slot, bytes));
+        let pool = Arc::get_mut(pool).expect("attach before admission");
+        pool.before_evict(ChatSlot::track_eviction);
+        pool.on_evict(move |slot, bytes| disk.try_save(slot, bytes));
+    }
+
+    pub fn track(
+        &self,
+        key: HistoryKey,
+    ) -> super::Pending {
+        self.0.store.track(key)
     }
 
     pub fn stats(&self) -> Counters {
@@ -343,6 +352,10 @@ impl Reader<'_> {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             let mut pin = store.try_pin(id).ok_or(io::ErrorKind::InvalidData)?;
+            // A conflicting branch can finish between selection and this pin.
+            if store.ambiguous(key) {
+                return Ok(None);
+            }
             let header = *pin.header();
             if HistoryKey::from(header) != key
                 || header.metadata_len > MAX_METADATA
@@ -356,7 +369,7 @@ impl Reader<'_> {
             let history: History = serde_json::from_slice(&metadata)?;
             drop(metadata);
             let session = {
-                let mut checked = ChatSession::check_snapshot_history(reader, |saved| {
+                let checked = ChatSession::check_snapshot_history(reader, |saved| {
                     history.matches_candidate(&incoming, session_id, saved, key)
                 })?;
                 if cancelled.load(Ordering::Acquire) {
@@ -365,7 +378,7 @@ impl Reader<'_> {
                 let session = tokio::runtime::Handle::current()
                     .block_on(slot.fresh_session())
                     .map_err(|_| io::ErrorKind::InvalidData)?;
-                session.read_snapshot(&mut checked)?;
+                session.read_checked_snapshot(checked)?;
                 session
             };
             slot.install_restored(session, history, key, incoming, session_id)

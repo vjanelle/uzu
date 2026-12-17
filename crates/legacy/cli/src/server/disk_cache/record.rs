@@ -238,6 +238,7 @@ pub(super) struct Reader {
     pub header: Header,
     stream: Stream,
     offset: usize,
+    pub corrupt_payload: bool,
 }
 
 impl Reader {
@@ -267,6 +268,7 @@ impl Reader {
             header,
             stream: Stream::new(cipher, &header),
             offset: 0,
+            corrupt_payload: false,
         })
     }
 
@@ -297,10 +299,15 @@ impl Read for Reader {
             s.buf.clear();
             s.reserve_buffer()?;
             s.buf.resize(len + TAG, 0);
-            self.file.read_exact(&mut s.buf)?;
+            if let Err(error) = self.file.read_exact(&mut s.buf) {
+                self.corrupt_payload = error.kind() == io::ErrorKind::UnexpectedEof;
+                return Err(error);
+            }
             let (nonce, aad) = s.advance();
-            s.cipher.key.open_in_place(nonce, aad, &mut s.buf).map_err(|_| invalid())?;
-            if s.counter == s.count && self.file.read(&mut [0])? != 0 {
+            if s.cipher.key.open_in_place(nonce, aad, &mut s.buf).is_err()
+                || (s.counter == s.count && self.file.read(&mut [0])? != 0)
+            {
+                self.corrupt_payload = true;
                 return Err(invalid());
             }
             s.buf.truncate(len);

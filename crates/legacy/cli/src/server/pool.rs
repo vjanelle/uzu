@@ -13,6 +13,7 @@ pub(super) struct Pool<T> {
     active: Arc<Semaphore>,
     total: usize,
     stopping: AtomicBool,
+    before_evict: fn(&mut T),
     evict: Option<Box<dyn Fn(T, usize) + Send + Sync>>,
     slots: Arc<Mutex<Slots<T>>>,
     prepare: fn(&T) -> Option<usize>,
@@ -86,6 +87,7 @@ impl<T: Send + 'static> Pool<T> {
             active: Arc::new(Semaphore::new(parallel)),
             total: parallel + queued,
             stopping: AtomicBool::new(false),
+            before_evict: |_| {},
             evict: None,
             slots: Arc::new(Mutex::new(Slots {
                 idle: Vec::new(),
@@ -96,6 +98,14 @@ impl<T: Send + 'static> Pool<T> {
             prepare,
             create: Box::new(create),
         }))
+    }
+
+    // This hook runs under the pool lock. Publish only a fixed-size key here.
+    pub fn before_evict(
+        &mut self,
+        track: fn(&mut T),
+    ) {
+        self.before_evict = track;
     }
 
     pub fn on_evict(
@@ -257,7 +267,8 @@ impl<T> Drop for Lease<T> {
             return;
         };
         while slots.used > slots.budget - weight {
-            let (oldest, size) = slots.idle.remove(0);
+            let (mut oldest, size) = slots.idle.remove(0);
+            (pool.before_evict)(&mut oldest);
             slots.used -= size;
             slots.evictions += 1;
             evicted.push((oldest, size));

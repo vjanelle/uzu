@@ -255,8 +255,15 @@ impl Routing {
         candidates: &mut Candidates,
     ) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        for (id, header) in self.store.headers() {
-            candidates.disk(id, HistoryKey::from(header));
+        {
+            // The pool lock prevents new transfers. Read pending keys first:
+            // they disappear only after the new header is visible or the job ends.
+            for key in self.store.pending() {
+                candidates.ram(key);
+            }
+            for (id, header) in self.store.headers() {
+                candidates.disk(id, HistoryKey::from(header));
+            }
         }
     }
 }

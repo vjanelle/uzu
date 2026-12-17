@@ -220,13 +220,23 @@ async fn snapshot_rebuilds_tool_boundary() {
     assert_eq!(bytes.len() as u64, original.snapshot_len().unwrap());
     let expected = original.messages().await;
     assert!(ChatSession::check_snapshot_history(bytes.as_slice(), |_| false).is_err());
-    let mut checked = ChatSession::check_snapshot_history(bytes.as_slice(), |history| history == expected).unwrap();
+    let mut checked_address = None;
+    let checked = ChatSession::check_snapshot_history(bytes.as_slice(), |history| {
+        checked_address = Some(history.as_ptr());
+        history == expected
+    })
+    .unwrap();
     let (restored, cold) = session(CALL).await;
-    restored.read_snapshot(&mut checked).unwrap();
+    restored.read_checked_snapshot(checked).unwrap();
     assert!(restored.messages().await.is_empty());
     let mut incoming = original.messages().await;
     incoming.push(result.clone());
-    let input = restored.validate_continuation(incoming, |messages, history| messages.starts_with(history)).unwrap();
+    let input = restored
+        .validate_continuation(incoming, |messages, history| {
+            assert_eq!(Some(history.as_ptr()), checked_address);
+            messages.starts_with(history)
+        })
+        .unwrap();
     assert_eq!(input, [result.clone()]);
     let live_reply = original.reply(vec![result], ChatReplyConfig::default()).await.unwrap();
     let cold_reply = restored.reply(input, ChatReplyConfig::default()).await.unwrap();

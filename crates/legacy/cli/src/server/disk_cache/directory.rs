@@ -126,6 +126,20 @@ impl Directory {
         self.open(&name(id, "uzu"), false)
     }
 
+    pub fn remove_corrupt(
+        &self,
+        id: Id,
+        file: &File,
+    ) -> io::Result<()> {
+        let pinned = file.metadata()?;
+        let named = self.read(id)?.metadata()?;
+        if named.dev() != pinned.dev() || named.ino() != pinned.ino() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        unlinkat(&self.0, name(id, "uzu"), AtFlags::empty())?;
+        Ok(())
+    }
+
     pub fn remove(
         &self,
         id: Id,

@@ -8,6 +8,7 @@ use std::{
 
 use super::{
     directory::Directory,
+    identity::HistoryKey,
     record::{self, Header, Id, Reader},
 };
 
@@ -54,6 +55,7 @@ struct Entry {
 struct Index {
     entries: HashMap<Id, Entry>,
     reader: Option<Id>,
+    pending: Vec<HistoryKey>,
     // Charge corrupt and incompatible files without making them eligible for eviction.
     stats: Stats,
 }
@@ -113,6 +115,20 @@ impl Index {
 struct Shared {
     dir: Directory,
     index: Mutex<Index>,
+}
+
+// Keep the branch visible until the writer publishes its header or skips it.
+pub struct Pending {
+    shared: Arc<Shared>,
+    key: HistoryKey,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut index = self.shared.index.lock().unwrap();
+        let position = index.pending.iter().position(|&k| k == self.key).unwrap();
+        index.pending.swap_remove(position);
+    }
 }
 
 pub struct DiskStore {
@@ -211,6 +227,34 @@ impl DiskStore {
 
     pub fn lookup_key(&self) -> &Id {
         &self.lookup
+    }
+
+    pub(super) fn track(
+        &self,
+        key: HistoryKey,
+    ) -> Pending {
+        self.shared.index.lock().unwrap().pending.push(key);
+        Pending {
+            shared: self.shared.clone(),
+            key,
+        }
+    }
+
+    pub(super) fn pending(&self) -> Vec<HistoryKey> {
+        self.shared.index.lock().unwrap().pending.clone()
+    }
+
+    pub(super) fn ambiguous(
+        &self,
+        key: HistoryKey,
+    ) -> bool {
+        let index = self.shared.index.lock().unwrap();
+        index.pending.iter().copied().chain(index.entries.values().map(|e| HistoryKey::from(e.header))).any(|other| {
+            other.namespace == key.namespace
+                && other.message_count == key.message_count
+                && other.visible == key.visible
+                && other.complete != key.complete
+        })
     }
 
     // Includes busy entries for ambiguity checks. Does no file I/O.
@@ -353,6 +397,23 @@ impl Read for PinnedRecord {
         &mut self,
         out: &mut [u8],
     ) -> io::Result<usize> {
-        self.reader.read(out)
+        let result = self.reader.read(out);
+        // Only a malformed or unauthenticated payload invalidates its file.
+        // Keep cancelled reads, history mismatches and transient I/O errors.
+        if self.reader.corrupt_payload {
+            let shared = &self.claim.shared;
+            let id = self.claim.id;
+            let entry = shared.index.lock().unwrap().entries.remove(&id);
+            // Keep charging the file if cleanup fails. Do not match or protect it.
+            if let Some(entry) = entry
+                && shared.dir.remove_corrupt(id, &self.reader.file).is_ok()
+            {
+                let mut index = shared.index.lock().unwrap();
+                index.stats.entries -= 1;
+                index.stats.bytes -= entry.bytes;
+                index.stats.evictions += 1;
+            }
+        }
+        result
     }
 }

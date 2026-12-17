@@ -36,6 +36,8 @@ struct Route {
 pub(super) struct ChatSlot {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     disk: Option<DiskCache>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pending: Option<super::disk_cache::Pending>,
     instance: ChatInstance,
     measure_energy: bool,
     chat: OnceCell<ChatSession>,
@@ -52,6 +54,8 @@ impl ChatSlot {
         Self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            pending: None,
             instance,
             measure_energy,
             chat: OnceCell::new(),
@@ -68,6 +72,15 @@ impl ChatSlot {
     ) -> Self {
         self.disk = Some(disk);
         self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn track_eviction(&mut self) {
+        if let Some(disk) = &self.disk
+            && let Some(key) = self.route.get_mut().unwrap().as_ref().and_then(|r| r.ready)
+        {
+            self.pending = Some(disk.track(key));
+        }
     }
 
     pub fn eligible(&self) -> bool {

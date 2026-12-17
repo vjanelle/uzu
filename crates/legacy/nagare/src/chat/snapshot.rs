@@ -2,7 +2,7 @@
 //! A snapshot consists of bounded chat metadata, sampled IDs, then the backend
 //! stream through EOF. Only the backend transfers model state.
 use std::{
-    io::{self, Cursor, Read, Write},
+    io::{self, Read, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -77,19 +77,24 @@ fn read_count(input: &mut dyn Read) -> io::Result<usize> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-fn read_history(input: &mut dyn Read) -> io::Result<(Vec<u8>, Vec<ChatMessage>)> {
+// Keep the checked messages and their stream together. Never replay the
+// serialized history into a second buffer during backend restore.
+pub struct CheckedSnapshot<R> {
+    history: Vec<ChatMessage>,
+    input: R,
+}
+
+fn read_history(input: &mut dyn Read) -> io::Result<Vec<ChatMessage>> {
     let mut magic = [0; 8];
     input.read_exact(&mut magic)?;
     check(&magic == MAGIC)?;
     let len = read_count(input)?;
     check(len <= MAX_HISTORY)?;
-    let mut bytes = vec![0; 12 + len];
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-    input.read_exact(&mut bytes[12..])?;
-    let history: Vec<ChatMessage> = serde_json::from_slice(&bytes[12..]).map_err(|_| invalid())?;
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes)?;
+    let history: Vec<ChatMessage> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     check(history_valid(&history))?;
-    Ok((bytes, history))
+    Ok(history)
 }
 
 // Count the same representation that write_snapshot streams. Never allocate a
@@ -282,14 +287,17 @@ impl ChatSession {
     }
 
     /// Check the authenticated history before allocating a session. Pass the
-    /// returned reader to read_snapshot. It includes the checked header.
+    /// checked snapshot to read_checked_snapshot without decoding history again.
     pub fn check_snapshot_history<R: Read>(
         mut input: R,
         matches: impl FnOnce(&[ChatMessage]) -> bool,
-    ) -> io::Result<impl Read> {
-        let (header, history) = read_history(&mut input)?;
+    ) -> io::Result<CheckedSnapshot<R>> {
+        let history = read_history(&mut input)?;
         check(matches(&history))?;
-        Ok(Cursor::new(header).chain(input))
+        Ok(CheckedSnapshot {
+            history,
+            input,
+        })
     }
 
     /// Restore into a fresh, private session. Discard it on error. The caller
@@ -298,9 +306,21 @@ impl ChatSession {
         &self,
         input: &mut dyn Read,
     ) -> io::Result<()> {
+        self.read_checked_snapshot(Self::check_snapshot_history(input, |_| true)?)
+    }
+
+    /// Consume the previously checked messages and the remaining backend stream.
+    pub fn read_checked_snapshot<R: Read>(
+        &self,
+        checked: CheckedSnapshot<R>,
+    ) -> io::Result<()> {
+        let CheckedSnapshot {
+            history,
+            mut input,
+        } = checked;
+        let input = &mut input;
         self.with_idle(|session, messages| {
             check(session.qwen4 && messages.is_empty() && session.encoding.state().tokens.is_empty())?;
-            let (_, history) = read_history(input)?;
             let count = read_count(input)?;
             check(count > 0 && session.instance.max_context_length().is_some_and(|limit| count <= limit))?;
             let mut ids = Vec::with_capacity(count);

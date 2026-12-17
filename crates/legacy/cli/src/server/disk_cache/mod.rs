@@ -12,7 +12,7 @@ pub(super) mod worker;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use record::Header;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) use store::DiskStore;
+pub(super) use store::{DiskStore, Pending};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use store::{PinnedRecord, Stats};
 

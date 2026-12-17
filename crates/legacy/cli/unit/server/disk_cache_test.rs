@@ -98,26 +98,70 @@ fn disk_cache_authenticated_stream() {
     let decrypted = read(&store, id).unwrap();
     assert_eq!(decrypted, original);
 
+    // Give each mutation its own committed record. A failed payload tag
+    // invalidates that record for subsequent reads.
+    drop(store);
+    let intact = || {
+        let mut output = File::options().create(true).truncate(true).write(true).mode(0o600).open(&file).unwrap();
+        output.write_all(&encrypted).unwrap();
+        drop(output);
+        DiskStore::open_for_test(&root, LIMIT, KEY).unwrap()
+    };
+    let store = intact();
     let mut changed = encrypted.clone();
     let offset = encrypted.len() - 2 * (chunk + 16);
     changed[offset..].rotate_left(chunk + 16);
     fs::write(&file, &changed).unwrap();
     let reordered = read(&store, id);
     assert!(!contains_canary && wrong_key.is_err() && reordered.is_err());
+    assert!(store.headers().is_empty());
+    drop(store);
     for index in [0, 8, 50, offset - 1, encrypted.len() - 1] {
+        let store = intact();
         changed.clone_from(&encrypted);
         changed[index] ^= 1;
         fs::write(&file, &changed).unwrap();
         assert!(read(&store, id).is_err());
     }
+    let store = intact();
     fs::write(&file, &encrypted[..encrypted.len() - 1]).unwrap();
     assert!(read(&store, id).is_err());
-    fs::write(&file, &encrypted).unwrap();
+    drop(store);
+    let store = intact();
     let mut pin = store.try_pin(id).unwrap();
     assert!(*pin.header() == h);
     assert!(pin.mark_used().is_err());
     File::options().append(true).open(&file).unwrap().write_all(&[0]).unwrap();
     assert!(io::copy(&mut pin, &mut io::sink()).is_err());
+}
+
+#[test]
+fn disk_cache_transient_and_replaced_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let id = put(&store, 1);
+    let file = path(&root, id);
+    let moved = file.with_extension("moved");
+    fs::rename(&file, &moved).unwrap();
+    assert!(store.try_pin(id).is_none());
+    assert_eq!(store.headers().len(), 1);
+    fs::rename(&moved, &file).unwrap();
+    assert_eq!(read(&store, id).unwrap(), [1, 1]);
+
+    let mut pin = store.try_pin(id).unwrap();
+    let mut data = fs::read(&file).unwrap();
+    fs::rename(&file, &moved).unwrap();
+    File::options().write(true).create_new(true).mode(0o600).open(&file).unwrap().write_all(&data).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(&moved, &data).unwrap();
+    assert!(io::copy(&mut pin, &mut io::sink()).is_err());
+    assert!(store.headers().is_empty());
+    assert!(file.exists());
+    drop(pin);
+    drop(store);
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
 
 #[test]
@@ -692,6 +736,7 @@ mod lifecycle {
 
     #[derive(Default)]
     struct Gates {
+        reply: StdMutex<Option<&'static str>>,
         read: Gate,
         write: Gate,
     }
@@ -772,7 +817,8 @@ mod lifecycle {
         {
             let state = (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap();
             state.0.extend_from_slice(&input.tokens);
-            let tokens = self.tokenizer.encode("Yes.<|im_end|>", false).unwrap();
+            let reply = self.gates.reply.lock().unwrap().take().unwrap_or("Yes.<|im_end|>");
+            let tokens = self.tokenizer.encode(reply, false).unwrap();
             let ids = tokens.get_ids().to_vec();
             let output = ids.into_iter().take(config.reply.token_limit.unwrap_or(u32::MAX) as usize).map(move |id| {
                 state.0.push(u64::from(id));
@@ -1039,8 +1085,67 @@ mod lifecycle {
         let mut bytes = fs::read(&file).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(file, bytes).unwrap();
-        assert_eq!(server.turn(more).await.0, "fresh");
+        assert_eq!(server.turn(more.clone()).await.0, "fresh");
         assert_eq!(server.disk.stats().failures, 1);
+        assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id));
+        server.turn(prompt("A")).await;
+        server.shutdown().await;
+        assert_eq!(server.disk.stats().written, 1);
+        drop(server);
+        let server = Server::open(&root, 2).await;
+        assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id));
+        assert_eq!(server.turn(more).await.0, "disk");
+    }
+
+    #[tokio::test]
+    async fn disk_cache_pending_branch_blocks_omitted_reasoning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let id = Some("same session");
+        let initial = vec![
+            ChatMessage::system().with_reasoning_effort(ReasoningEffort::High),
+            ChatMessage::user().with_text("Question".into()),
+        ];
+        let lease = async |server: &Server, messages: &[ChatMessage]| {
+            server.pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&server.routing)).0
+        };
+        let branch = async |server: &Server, reply: &'static str| {
+            *server.gates.reply.lock().unwrap() = Some(reply);
+            let slot = lease(server, &initial).await;
+            let (chat, input) = slot.prepare_chat(initial.clone(), id, true).await.unwrap();
+            let result = chat.reply(input, Default::default()).await.unwrap();
+            slot.complete(result[0].finish_reason.as_ref(), Some(vec![]));
+            assert!(chat.messages().await.last().unwrap().reasoning().is_some());
+            chat.snapshot_len().unwrap();
+            slot.saved_history().unwrap().0
+        };
+        let server = Server::open(&root, 1).await;
+        let first = branch(&server, "one</think>Yes.<|im_end|>").await;
+        server.shutdown().await;
+        drop(server);
+        let server = Server::open(&root, 1).await;
+        let mut more = initial.clone();
+        more.push(ChatMessage::assistant().with_text("Yes.".into()));
+        more.push(ChatMessage::user().with_text("Next".into()));
+        let mut stale = lease(&server, &more).await;
+        assert!(stale.disk_candidate().is_some());
+        let second = branch(&server, "two</think>Yes.<|im_end|>").await;
+        assert!(first.visible == second.visible && first.complete != second.complete);
+        let (started, resume) = server.gates.write.pause();
+        server.turn(prompt("unrelated")).await;
+        timeout(Duration::from_secs(3), started).await.unwrap().unwrap();
+        let candidate = lease(&server, &more).await.disk_candidate();
+        resume.send(()).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while server.disk.stats().outgoing_bytes > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.routing.store.stats().entries, 2);
+        let restored = stale.restore(&more, id).await.unwrap();
+        assert!(!restored && candidate.is_none());
     }
 
     #[tokio::test]
