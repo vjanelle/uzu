@@ -2,6 +2,7 @@
 use std::{
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,6 +16,8 @@ use tokio::{
     time::timeout,
 };
 use uzu::{engine::Engine, session::classification::ClassificationSession};
+
+use super::review::{ReviewSlot, review_deadline, score_native};
 
 pub(super) fn eligibility(
     context: &Value,
@@ -50,7 +53,7 @@ struct Worker {
 pub(super) struct Momonga(Runtime);
 
 enum Runtime {
-    Native(ClassificationSession),
+    Native(Arc<Mutex<ClassificationSession>>),
     Onnx(Mutex<Option<Worker>>),
 }
 
@@ -108,12 +111,13 @@ impl Momonga {
             );
             let model =
                 engine.model_by_path(path.to_string_lossy().into_owned()).await?.context("Missing Momonga model")?;
-            let guard = Self(Runtime::Native(engine.classification(model).await?));
+            let guard = Self(Runtime::Native(Arc::new(Mutex::new(engine.classification(model).await?))));
             let warmup = guard
                 .score(
                     "Read README.md",
                     &json!({"live_cwd":"/project"}),
                     &json!({"name":"Read","input":{"file_path":"/project/README.md"}}),
+                    None,
                 )
                 .await;
             ensure!(matches!(warmup, Ok(Some(_))), "Momonga BF16 startup check failed: {warmup:?}");
@@ -152,19 +156,19 @@ impl Momonga {
         intent: &str,
         context: &Value,
         call: &Value,
+        review_slot: Option<ReviewSlot>,
     ) -> Result<Option<f64>, &'static str> {
         let slot = match &self.0 {
             Runtime::Native(session) => {
                 let input = vec![ClassificationMessage::user(prompt(intent, context, call)?)];
-                return timeout(Duration::from_secs(15), async {
+                return score_native(session, review_slot, review_deadline(), |session| async move {
                     if session.count_input_tokens(&input).await.map_err(|_| "error")? > 1024 {
                         return Ok(None);
                     }
                     let output = session.classify(input).await.map_err(|_| "error")?;
                     probability(&output.logits).map(Some)
                 })
-                .await
-                .map_err(|_| "timeout")?;
+                .await;
             },
             Runtime::Onnx(slot) => slot,
         };

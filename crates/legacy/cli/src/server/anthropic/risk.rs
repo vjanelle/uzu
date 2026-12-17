@@ -1,8 +1,10 @@
 //! Score Bash text with a native Uzu decision session or a private GGUF worker.
 use shoji::types::session::decision::{DecisionAnswer, DecisionInput, DecisionQuestion};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 use uzu::{engine::Engine, session::decision::DecisionSession};
 
+use super::review::{ReviewSlot, review_deadline, score_native};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -45,7 +47,7 @@ pub(super) struct CommandRisk(Runtime);
 
 enum Runtime {
     Native {
-        session: DecisionSession,
+        session: Arc<Mutex<DecisionSession>>,
         questions: Vec<DecisionQuestion>,
     },
     Gguf(Gguf),
@@ -85,20 +87,23 @@ impl CommandRisk {
             let model =
                 engine.model_by_path(path.to_string_lossy().into_owned()).await?.context("Missing Yannelli model")?;
             Runtime::Native {
-                session: engine.decision(model).await?,
+                session: Arc::new(Mutex::new(engine.decision(model).await?)),
                 questions,
             }
         } else {
             Runtime::Gguf(Gguf::start(path).await?)
         };
         let risk = Self(runtime);
-        risk.score("pwd").await.map_err(|reason| anyhow::anyhow!("Command risk startup check failed ({reason})"))?;
+        risk.score("pwd", None)
+            .await
+            .map_err(|reason| anyhow::anyhow!("Command risk startup check failed ({reason})"))?;
         Ok(risk)
     }
 
     pub(super) async fn score(
         &self,
         command: &str,
+        slot: Option<ReviewSlot>,
     ) -> Result<Scores, &'static str> {
         let state = json!({"command":command, "shell":"bash"});
         if state.to_string().len() > 3500 {
@@ -114,10 +119,10 @@ impl CommandRisk {
                     state: serde_json::to_string_pretty(&state).map_err(|_| "error")?,
                     questions: questions.clone(),
                 };
-                let output = tokio::time::timeout(Duration::from_secs(15), session.decide(input))
-                    .await
-                    .map_err(|_| "timeout")?
-                    .map_err(|_| "error")?;
+                let output = score_native(session, slot, review_deadline(), |session| async move {
+                    session.decide(input).await.map_err(|_| "error")
+                })
+                .await?;
                 let probability = |answer: &DecisionAnswer| match answer {
                     DecisionAnswer::YesNo {
                         yes_probability,

@@ -3,7 +3,9 @@ mod content_part;
 mod dashboard;
 mod error;
 mod log;
+mod pool;
 mod request_info;
+mod web_search;
 
 pub mod chat_completions;
 pub mod chat_tool_calls;

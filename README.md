@@ -87,6 +87,24 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
+### Parallel chat requests
+
+OpenAI and Anthropic share a limit of 8 active requests and 32 waiting requests.
+Use `--max-parallel` to set the active limit. Use `--queue-depth` to set the waiting limit.
+The server starts waiting requests in arrival order. Set `--queue-depth 0` to disable the queue.
+When both limits are full, the server returns HTTP 429 before it starts a response stream.
+Retry the request later. The dashboard and model list remain available.
+
+Token counts and web searches use the same slots. A chat request keeps its slot through permission checks.
+Models without token counting support return HTTP 400 for a token count request.
+For queued counts, the server sends whitespace to detect disconnected clients.
+If the backend fails after HTTP 200, the JSON response contains an `error` field. Check for this field before using `input_tokens`.
+Slots share model weights. Each slot creates a separate conversation and token cache when needed.
+Chat permission checks use a separate context in each slot.
+Reduce `--max-parallel` if memory use is too high. Waiting requests also use memory for their input.
+The prefix cache applies only when a prompt extends the history in the assigned slot.
+These limits do not apply to dedicated decision servers.
+
 ### Live dashboard
 
 Open [the dashboard](http://127.0.0.1:8000/dashboard) after you start the chat server.
@@ -111,7 +129,30 @@ The static page is public. The server checks the key on `GET /dashboard/metrics`
 
 The chat server accepts Anthropic Messages requests at `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 It supports JSON and streaming replies, system prompts, base64 images, client tools, and tool results.
-Claude Code runs the tools, including `WebFetch` and Bash, on the client machine. Uzu returns the proposed call and its permission verdict.
+Claude Code runs client tools such as `WebFetch` and Bash on the client machine. Uzu returns the proposed call and its permission verdict.
+
+**Optional web search**
+
+Uzu disables server-side web search by default. To enable [Brave Search](https://api-dashboard.search.brave.com/), use the server terminal before you start Mirai.
+In Bash or zsh, run the following commands. Paste the Brave API key when the terminal waits for input. Press Enter.
+
+```bash
+export MIRAI_WEB_SEARCH_PROVIDER=brave-llm
+read -rs BRAVE_SEARCH_API_KEY && export BRAVE_SEARCH_API_KEY
+```
+
+Use `brave-llm` for [Brave LLM Context](https://api-dashboard.search.brave.com/documentation/services/llm-context).
+Uzu requests excerpts from up to 8 URLs, with an approximate budget of 4,096 tokens total and 1,024 tokens per URL.
+For shorter snippets, set `MIRAI_WEB_SEARCH_PROVIDER=brave` to use Brave Web Search.
+Both options use the same API key.
+
+Keep the Brave key in the server terminal. Claude Code uses its own credentials.
+After Claude Code approves `WebSearch`, it sends a separate `web_search_20250305` request to `/v1/messages`.
+Uzu sends the query and domain filters to Brave once. It returns links and snippets without fetching the pages.
+Any client with access to this endpoint can use your Brave quota. Use `MIRAI_SERVER_API_KEY` to restrict access.
+To disable search, unset `MIRAI_WEB_SEARCH_PROVIDER` and restart the server.
+
+**Start the server and Claude Code**
 
 Use the same local Qwen4 model for chat and permission checks to share the weights.
 Mirai uses separate sessions and resets the review session before each check. The reviewer cannot run tools.
@@ -142,7 +183,12 @@ Mirai excludes separate Claude Code reminders and local command output from the 
 After a successful Skill launch, Mirai excludes the skill text from the permission check. The chat model still receives it.
 For a standalone `resume`, `continue`, `keep going`, `go ahead`, `proceed`, `do that`, `retry`, or `retry again`, Mirai uses the preceding instruction.
 Mirai stops at a `/clear` command.
-Mirai searches only the messages in the current request. A new restriction or cancellation replaces the earlier instruction.
+After Claude Code compacts a conversation, Mirai can recover the user instruction from the preceding turn.
+The session, workspace, and last issued tool call must match. Mirai keeps up to 32 such records in memory.
+Generated summaries and tool results cannot authorize a new action. A new restriction or cancellation takes priority.
+The reviewer sees up to four recent outcomes and two refusals, including file paths, short commands and limited directory listings.
+It groups consecutive identical workspace snapshots and keeps the tool IDs and rules.
+A busy reviewer waits for its turn within the 15-second review deadline. A timeout cannot grant permission.
 Mirai returns `safeguard_results` by tool ID in the response or the final `message_delta.delta`.
 The chat reviewer can approve ordinary task-related writes and edits under `/tmp`, including subdirectories outside the project.
 Read-only instructions, client rules, and additional checks still apply. A temporary path alone cannot authorize a shell command.
@@ -332,10 +378,14 @@ mirai server --model trymirai/Qwen4-35B-A3B-M \
 The GGUF version uses a private worker. Both versions receive only the Bash command, shell name, and two questions.
 Yannelli scores the command without running it. The permission model still checks authorization for every tool.
 A risk score of at least 50% flags the command. A review score of at least 50% requires human review unless a model already flagged the command.
-There is one exception for chat reviewers. If the reviewer approves a single project file removal, the dashboard shows the Yannelli scores as advisory.
+Chat reviewers can treat Yannelli scores as advisory for two narrowly defined cases.
+The first case is removal of one project file.
 This applies only to a standalone `rm` or `unlink` with one simple relative path, without options, hidden components, expansions or redirects.
 The client must report the primary project root as its current directory and its resolved path, with no custom rules or delegated task.
 The server checks path syntax only. The client must enforce filesystem boundaries, including symlinks.
+The second case is a masked `gh auth status` check in the trusted project or a subdirectory.
+The check can include `which gh &&`, `2>&1` and a numeric `head` limit. Options that reveal a token never qualify.
+The chat reviewer must approve the exact command. Custom rules and delegated tasks exclude both exceptions.
 Momonga can still veto the call. Decision models retain the original Yannelli thresholds.
 A failed check cannot grant permission. Mirai declines to score a command if its serialized state exceeds 3,500 bytes.
 

@@ -13,7 +13,7 @@ use rocket::{
     serde::json::Json,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::Instrument;
 use uzu::{
@@ -38,13 +38,16 @@ use crate::{
         content_part::{OaiContentPart, deserialize_message_content},
         dashboard::{Api, Dashboard},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
+        pool::{Pool, Reservation},
         request_info::RequestInfo,
         request_log::RequestLog,
+        state::{ChatSlot, response_bytes},
     },
 };
 
 pub struct ChatState {
-    pub session: Arc<Mutex<ChatSession>>,
+    pub(super) pool: Arc<Pool<ChatSlot>>,
+    pub(super) supports_token_count: bool,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
 }
@@ -127,7 +130,7 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
 }
 
-// Client model IDs are labels only. Both reply formats use the same loaded session.
+// Client model IDs are labels only. Both reply formats use the same loaded model.
 fn response_model(
     requested: Option<String>,
     loaded: &str,
@@ -643,7 +646,9 @@ fn oai_error_body(
     code: &str,
     message: &str,
 ) -> OaiErrorResponse {
-    let kind = if status.code < 500 {
+    let kind = if status == Status::TooManyRequests {
+        "rate_limit_error"
+    } else if status.code < 500 {
         "invalid_request_error"
     } else {
         "server_error"
@@ -799,6 +804,16 @@ pub(super) async fn prepare_input(
     Ok(messages)
 }
 
+pub(super) async fn prepare_chat(
+    slot: &ChatSlot,
+    messages: Vec<ChatMessage>,
+    prefix_cache: bool,
+) -> Result<(&ChatSession, Vec<ChatMessage>), ChatSessionError> {
+    let session = slot.session().await?;
+    let input = prepare_input(session, messages, prefix_cache).await?;
+    Ok((session, input))
+}
+
 fn send_response(
     sender: &mpsc::UnboundedSender<Vec<u8>>,
     response: &ChatCompletionResponse,
@@ -807,7 +822,7 @@ fn send_response(
 }
 
 /// Cancels the turn and waits for it to wind down before the caller releases
-/// the session lock: a request arriving right after a cancellation must not
+/// the slot: a request arriving right after a cancellation must not
 /// catch the session mid-cleanup, where it rejects operations.
 pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
     stream.cancel_token().cancel();
@@ -815,7 +830,7 @@ pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
 }
 
 async fn run_blocking(
-    session: Arc<Mutex<ChatSession>>,
+    reservation: Reservation<ChatSlot>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -826,30 +841,16 @@ async fn run_blocking(
     sender: mpsc::UnboundedSender<Vec<u8>>,
     mut log: RequestLog,
 ) {
-    // A blocking response writes nothing until generation finishes, and Rocket
-    // only discovers a vanished client through a failed socket write, which is
-    // what makes it drop the body receiver that `sender.closed()` observes. A
-    // periodic newline — insignificant leading whitespace for the JSON body —
-    // keeps forcing that write while the request queues and generates.
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(3));
-
-    // Requests serialize on the single session, so a client can disconnect
-    // while still queued; generating for it would block everyone behind it.
-    let mut lock = std::pin::pin!(session.lock());
-    let session = loop {
-        tokio::select! {
-            session = &mut lock => break session,
-            () = sender.closed() => {
-                log.fail("client disconnected");
-                return;
-            },
-            _ = keepalive.tick() => {
-                let _ = sender.send(b"\n".to_vec());
-            },
-        }
+    let slot = tokio::select! {
+        biased;
+        () = sender.closed() => {
+            log.fail("client disconnected");
+            return;
+        },
+        slot = reservation => slot,
     };
     log.turn.activate();
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let (session, input) = match prepare_chat(&slot, messages, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -858,6 +859,10 @@ async fn run_blocking(
         },
     };
 
+    if sender.is_closed() {
+        log.fail("client disconnected");
+        return;
+    }
     // Drive the reply through its stream instead of ChatSession::reply, which
     // cannot be cancelled: racing each chunk against the channel closing
     // notices a disconnect mid-generation. Cancelling stops the backend at the
@@ -871,10 +876,6 @@ async fn run_blocking(
                 cancel_and_drain(&stream).await;
                 log.fail("client disconnected");
                 return;
-            },
-            _ = keepalive.tick() => {
-                let _ = sender.send(b"\n".to_vec());
-                continue;
             },
         };
         let Some(chunk) = chunk else {
@@ -895,6 +896,7 @@ async fn run_blocking(
             ChatSessionStreamChunk::Error {
                 error,
             } => {
+                cancel_and_drain(&stream).await;
                 log.fail(&error.to_string());
                 send_error_body(&sender, &stream_error_body(&error));
                 return;
@@ -951,7 +953,7 @@ async fn run_blocking(
 }
 
 async fn run_stream(
-    session: Arc<Mutex<ChatSession>>,
+    reservation: Reservation<ChatSlot>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -962,18 +964,17 @@ async fn run_stream(
     sender: mpsc::UnboundedSender<Event>,
     mut log: RequestLog,
 ) {
-    // Same as the blocking path: don't start generating for a client that
-    // disconnected while queued on the session.
-    let session = tokio::select! {
-        session = session.lock() => session,
+    let slot = tokio::select! {
+        biased;
         () = sender.closed() => {
             log.fail("client disconnected");
             return;
         },
+        slot = reservation => slot,
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     log.turn.activate();
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let (session, input) = match prepare_chat(&slot, messages, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -986,7 +987,7 @@ async fn run_stream(
         },
     };
 
-    let _ = sender.send(Event::data(chunk_json(
+    let start = chunk_json(
         &id,
         &model,
         created,
@@ -996,7 +997,11 @@ async fn run_stream(
         },
         None,
         None,
-    )));
+    );
+    if sender.send(Event::data(start)).is_err() {
+        log.fail("client disconnected");
+        return;
+    }
 
     let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
@@ -1194,6 +1199,7 @@ async fn run_stream(
             ChatSessionStreamChunk::Error {
                 error,
             } => {
+                cancel_and_drain(&stream).await;
                 errored = true;
                 log.fail(&error.to_string());
                 // Committed 200 stream: report as an OpenAI-style error event.
@@ -1319,6 +1325,14 @@ pub async fn handle_chat_completions(
         },
     };
 
+    let Some(reservation) = chat.pool.reserve() else {
+        let status = Status::TooManyRequests;
+        return ChatCompletionResult::Error(status::Custom(
+            status,
+            Json(oai_error_body(status, "rate_limit_exceeded", "The chat queue is full. Retry later.")),
+        ));
+    };
+
     let log = RequestLog::start(
         dashboard.queue(Api::OpenAI),
         is_stream,
@@ -1334,20 +1348,10 @@ pub async fn handle_chat_completions(
 
     let id = request_info.id.as_str().to_owned();
     if is_stream {
-        let session = Arc::clone(&chat.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(session, messages, config, id, model, created, chat.prefix_cache, parameter_types, sender, log)
-                .in_current_span(),
-        );
-        let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
-        ChatCompletionResult::Stream(EventStream::from(body))
-    } else {
-        let session = Arc::clone(&chat.session);
-        let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(
-            run_blocking(
-                session,
+            run_stream(
+                reservation,
                 messages,
                 config,
                 id,
@@ -1360,7 +1364,26 @@ pub async fn handle_chat_completions(
             )
             .in_current_span(),
         );
-        let body: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
+        let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
+        ChatCompletionResult::Stream(EventStream::from(body).heartbeat(std::time::Duration::from_secs(3)))
+    } else {
+        let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(
+            run_blocking(
+                reservation,
+                messages,
+                config,
+                id,
+                model,
+                created,
+                chat.prefix_cache,
+                parameter_types,
+                sender,
+                log,
+            )
+            .in_current_span(),
+        );
+        let body: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> = Box::pin(response_bytes(receiver, false));
         // Hand the body to Rocket immediately so it can write keepalives and
         // drop the receiver when the client disconnects. Any backend error
         // occurs after the 200 response is committed and is sent in the body.

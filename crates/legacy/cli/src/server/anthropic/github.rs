@@ -3,6 +3,22 @@ use serde_json::Value;
 
 pub(super) const EXPLANATION: &str = "Direct GitHub fetch refused. Use the GitHub CLI (gh) instead. Use gh api for files or API data, gh repo clone for a repository, or gh release download for release assets.";
 
+// Match the entire literal command. No extra flags, expansions, file redirects
+// or shell commands qualify for advisory risk scoring.
+pub(super) fn masked_status(command: &str) -> bool {
+    let command = command.trim_matches([' ', '\t']);
+    let command = command.strip_prefix("which gh && ").unwrap_or(command);
+    let Some(rest) = command.strip_prefix("gh auth status") else {
+        return false;
+    };
+    let rest = rest.strip_prefix(" 2>&1").unwrap_or(rest);
+    rest.is_empty()
+        || rest.strip_prefix(" | head -").is_some_and(|n| {
+            let n = n.strip_prefix("n ").unwrap_or(n);
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 fn github_url(value: &str) -> bool {
     let value = value.trim();
     let url = if value.contains("://") {

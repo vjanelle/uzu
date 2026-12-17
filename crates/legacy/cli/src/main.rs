@@ -51,7 +51,13 @@ enum Commands {
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// Reuse the previous request's state when the new prompt extends it (enabled by default).
+        /// Maximum number of active chat requests, including permission checks.
+        #[arg(long, default_value = "8")]
+        max_parallel: std::num::NonZeroUsize,
+        /// Maximum number of waiting chat requests. Set 0 to reject requests when all slots are busy.
+        #[arg(long, default_value_t = 32)]
+        queue_depth: usize,
+        /// Reuse a slot's state when the new prompt extends its history (enabled by default).
         #[arg(long = "prefix-cache", action = clap::ArgAction::SetTrue, conflicts_with = "no_prefix_cache")]
         prefix_cache: bool,
         /// Reset the session on every request, disabling prefix cache reuse.
@@ -92,6 +98,8 @@ async fn run(cli: Cli) -> Result<()> {
             model,
             port,
             host,
+            max_parallel,
+            queue_depth,
             prefix_cache,
             no_prefix_cache,
             permission_model,
@@ -104,6 +112,8 @@ async fn run(cli: Cli) -> Result<()> {
                 model,
                 host,
                 port,
+                max_parallel.get(),
+                queue_depth,
                 prefix_cache || !no_prefix_cache,
                 verbose_file_log,
                 cli.seed,

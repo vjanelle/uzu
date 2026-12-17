@@ -9,6 +9,7 @@ use crate::{
             OaiTool, OaiToolFunction, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             insert_tools_message, tool_call_result_block, tool_parameter_types,
         },
+        web_search::SearchRequest,
     },
 };
 use serde::Deserialize;
@@ -19,6 +20,7 @@ use shoji::types::{
 };
 
 pub struct Input {
+    pub session: Option<String>,
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub config: ChatReplyConfig,
@@ -26,6 +28,7 @@ pub struct Input {
     pub tool_names: HashSet<String>,
     pub stream: bool,
     pub review: Option<Review>,
+    pub search: Option<SearchRequest>,
 }
 
 #[derive(Deserialize)]
@@ -53,10 +56,17 @@ struct Request {
 
 #[derive(Deserialize)]
 struct Tool {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     name: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
     input_schema: Value,
+    #[serde(rename = "max_uses")]
+    _max_uses: Option<std::num::NonZeroU32>,
+    allowed_domains: Option<Vec<String>>,
+    blocked_domains: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -136,13 +146,67 @@ impl Content {
     }
 }
 
+impl Request {
+    // Claude Code issues a separate, single-query request after it approves WebSearch.
+    // Never treat a client tool or a conversation transcript as a search query.
+    fn take_search(&mut self) -> Result<Option<SearchRequest>, String> {
+        if !self.tools.iter().any(|t| t.kind.as_deref() == Some("web_search_20250305")) {
+            return Ok(None);
+        }
+        let ([tool], [message]) = (self.tools.as_slice(), self.messages.as_slice()) else {
+            return Err("web_search requires one tool and one user message".into());
+        };
+        if tool.name != "web_search"
+            || !tool.input_schema.is_null()
+            || message.role != "user"
+            || !self.safeguards.is_empty()
+            || self.tool_choice.as_ref().is_some_and(|choice| match choice["type"].as_str() {
+                Some("auto") => false,
+                Some("tool") => choice["name"] != "web_search",
+                _ => true,
+            })
+        {
+            return Err("expected a standalone Claude Code web_search request".into());
+        }
+        let text = match &message.content {
+            Content::Text(text) => text,
+            Content::Blocks(blocks) => match blocks.as_slice() {
+                [
+                    Block::Text {
+                        text,
+                    },
+                ] => text,
+                _ => return Err("web_search requires one text block".into()),
+            },
+        };
+        let query = text
+            .strip_prefix("Perform a web search for the query: ")
+            .ok_or("expected a Claude Code web_search query")?;
+        let tool = self.tools.pop().unwrap();
+        self.tool_choice = None;
+        SearchRequest::new(query, tool.allowed_domains, tool.blocked_domains).map(Some)
+    }
+}
+
 impl Input {
     pub fn parse(
         body: Value,
         support: ThinkingSupport,
         count: bool,
     ) -> Result<Self, String> {
-        let req: Request = serde_json::from_value(body).map_err(|e| e.to_string())?;
+        // Claude Code encodes device, account and session identity in metadata.user_id.
+        let session = body
+            .pointer("/metadata/user_id")
+            .and_then(Value::as_str)
+            .filter(|key| {
+                key.len() <= 1024
+                    && serde_json::from_str::<Value>(key)
+                        .ok()
+                        .and_then(|v| uuid::Uuid::parse_str(v["session_id"].as_str()?).ok())
+                        .is_some_and(|id| !id.is_nil())
+            })
+            .map(str::to_owned);
+        let mut req: Request = serde_json::from_value(body).map_err(|e| e.to_string())?;
         if req.model.trim().is_empty() || req.messages.is_empty() {
             return Err("model and messages are required".into());
         }
@@ -155,6 +219,7 @@ impl Input {
         if req.safeguards.len() > 1 {
             return Err("specify at most one dangerous_tool_use safeguard".into());
         }
+        let search = req.take_search()?;
         let mut messages = Vec::new();
         let mut system = ChatMessage::system();
         if let Some(content) = req.system {
@@ -312,6 +377,7 @@ impl Input {
         validate_sampling(&options).map_err(|(_, detail)| detail)?;
         let config = build_reply_config(&options).map_err(|e| e.message())?.with_tool_turn_limit(Some(0));
         Ok(Self {
+            session,
             model: req.model,
             messages,
             config,
@@ -319,6 +385,7 @@ impl Input {
             tool_names: selected.iter().map(|tool| tool.function.name.clone()).collect(),
             stream: req.stream,
             review: req.safeguards.into_iter().next(),
+            search,
         })
     }
 }

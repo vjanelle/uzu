@@ -1,5 +1,8 @@
 use super::Input;
-use crate::server::chat_tool_calls::coerce_tool_call;
+use crate::server::{
+    chat_tool_calls::coerce_tool_call,
+    web_search::{SearchError, SearchRequest, SearchResult},
+};
 use serde_json::{Value, json};
 use shoji::types::session::chat::{ChatContentBlock, ChatReply, ChatReplyFinishReason};
 use std::collections::HashSet;
@@ -62,6 +65,50 @@ pub(super) fn message(
     Ok(msg)
 }
 
+pub(super) fn search_message(
+    id: &str,
+    model: &str,
+    request: &SearchRequest,
+    results: Result<Vec<SearchResult>, SearchError>,
+) -> Value {
+    let mut msg = envelope(id, model);
+    let tool_id = format!("srvtoolu_{}", Uuid::new_v4().simple());
+    let mut snippets = Vec::new();
+    let content = match results {
+        Ok(hits) => {
+            let mut links = Vec::new();
+            for hit in hits.into_iter().filter(|hit| request.permits(&hit.url)) {
+                // Claude Code reads titles and URLs. Only Anthropic can issue encrypted content.
+                links.push(json!({"type":"web_search_result","url":hit.url,"title":hit.title,
+                    "page_age":null,"encrypted_content":""}));
+                if !hit.snippet.is_empty() {
+                    snippets.push(format!("[{}] {}", links.len(), hit.snippet));
+                }
+            }
+            Value::Array(links)
+        },
+        Err(error) => {
+            let code = match error {
+                SearchError::RateLimited => "too_many_requests",
+                SearchError::InvalidQuery => "invalid_tool_input",
+                SearchError::Unavailable => "unavailable",
+            };
+            json!({"type":"web_search_tool_result_error","error_code":code})
+        },
+    };
+    let mut blocks = vec![
+        json!({"type":"server_tool_use","id":tool_id,"name":"web_search","input":{"query":request.query}}),
+        json!({"type":"web_search_tool_result","tool_use_id":tool_id,"content":content}),
+    ];
+    if !snippets.is_empty() {
+        blocks.push(json!({"type":"text","text":snippets.join("\n")}));
+    }
+    msg["content"] = Value::Array(blocks);
+    msg["stop_reason"] = json!("end_turn");
+    msg["usage"]["server_tool_use"] = json!({"web_search_requests":1});
+    msg
+}
+
 pub struct Output {
     pub sender: UnboundedSender<Vec<u8>>,
     pub stream: bool,
@@ -111,13 +158,21 @@ impl Output {
         &mut self,
         text: &str,
     ) {
+        self.text_at(0, text);
+    }
+
+    fn text_at(
+        &mut self,
+        index: usize,
+        text: &str,
+    ) {
         let Some(delta) = text.get(self.emitted..).filter(|s| !s.is_empty()) else {
             return;
         };
         if self.emitted == 0 {
-            self.event(json!({"index":0,"content_block":{"type":"text","text":""}}), "content_block_start");
+            self.event(json!({"index":index,"content_block":{"type":"text","text":""}}), "content_block_start");
         }
-        self.event(json!({"index":0,"delta":{"type":"text_delta","text":delta}}), "content_block_delta");
+        self.event(json!({"index":index,"delta":{"type":"text_delta","text":delta}}), "content_block_delta");
         self.emitted = text.len();
     }
 
@@ -130,10 +185,12 @@ impl Output {
         }
         for (index, block) in msg["content"].as_array().unwrap().iter().enumerate() {
             if let Some(text) = block["text"].as_str() {
-                self.text(text);
+                self.text_at(index, text);
+            } else if block["type"] == "web_search_tool_result" {
+                self.event(json!({"index":index,"content_block":block}), "content_block_start");
             } else {
                 // Emit only finalized JSON. A partial tool must never be eligible for approval.
-                let start = json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}});
+                let start = json!({"type":block["type"],"id":block["id"],"name":block["name"],"input":{}});
                 self.event(json!({"index":index, "content_block":start}), "content_block_start");
                 let delta = json!({"type":"input_json_delta","partial_json":block["input"].to_string()});
                 self.event(json!({"index":index, "delta":delta}), "content_block_delta");

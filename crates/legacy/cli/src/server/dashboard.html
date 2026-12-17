@@ -339,6 +339,7 @@ function render(d) {
     tr.cells[1].append(badge);
     const notes = [];
     if (check.reason === "project_removal_approved") notes.push("Single project file · Bash risk advisory");
+    if (check.reason === "gh_status_approved") notes.push("Masked GitHub status · Bash risk advisory");
     if (check.reason === "chat_flagged") notes.push("Permission model declined");
     if (check.outcome === "unavailable" && check.reason) notes.push(check.reason.replaceAll("_"," "));
     if (uncertain) notes.push("Manual review required · Approval threshold 99%");

@@ -2,6 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
+source .env
+export MIRAI_WEB_SEARCH_PROVIDER BRAVE_SEARCH_API_KEY MIRAI_SERVER_API_KEY
+
 if [[ ! -x target/debug/cli ]]; then
   cargo build -p cli
 fi

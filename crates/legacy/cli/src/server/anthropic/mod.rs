@@ -7,6 +7,7 @@ mod response;
 mod review;
 mod risk;
 
+use futures_util::{FutureExt, Stream};
 use rocket::{
     State,
     data::{ByteUnit, Data},
@@ -17,16 +18,18 @@ use rocket::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use uzu::session::chat::{ChatSession, ChatSessionStreamChunk};
+use tokio::sync::mpsc;
+use uzu::session::chat::{ChatSessionError, ChatSessionStreamChunk};
 
 use super::{
     ChatState,
-    chat_completions::{cancel_and_drain, prepare_input},
+    chat_completions::{cancel_and_drain, prepare_chat},
     chat_tool_calls::withhold_stream_text,
     dashboard::{Api, Dashboard, Turn},
+    pool::Lease,
     request_info::RequestInfo,
+    state::{ChatSlot, response_bytes},
+    web_search::{SearchProvider, SearchRequest},
 };
 use input::Input;
 use response::Output;
@@ -35,6 +38,15 @@ pub use review::{Authorizer, Reviewer};
 pub(crate) use risk::Scores;
 
 type Error = Custom<Json<Value>>;
+
+fn overloaded() -> Error {
+    Custom(
+        Status::TooManyRequests,
+        Json(json!({
+            "type":"error","error":{"type":"rate_limit_error","message":"The chat queue is full. Retry later."}
+        })),
+    )
+}
 
 fn invalid(detail: String) -> Error {
     Custom(Status::BadRequest, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":detail}})))
@@ -72,11 +84,34 @@ pub async fn count_tokens(
     body: Data<'_>,
     chat: &State<ChatState>,
     _info: &RequestInfo,
-) -> Result<Json<Value>, Error> {
+) -> Result<(ContentType, ByteStream<impl Stream<Item = Vec<u8>> + Send>), Error> {
     let input = parse(body, chat, true).await?;
-    let count =
-        chat.session.lock().await.count_input_tokens(&input.messages).await.map_err(|e| invalid(e.to_string()))?;
-    Ok(Json(json!({"input_tokens":count})))
+    let mut reservation = chat.pool.reserve().ok_or_else(overloaded)?;
+    // Reject unsupported models before a queued response commits HTTP 200.
+    if !chat.supports_token_count {
+        return Err(invalid(ChatSessionError::UnsupportedModel {}.to_string()));
+    }
+    let (sender, rx) = mpsc::unbounded_channel();
+    let count = async move |slot: Lease<ChatSlot>| {
+        let count = slot.session().await?.count_input_tokens(&input.messages).await?;
+        Ok::<_, ChatSessionError>(json!({"input_tokens":count}))
+    };
+    if let Some(slot) = reservation.as_mut().now_or_never() {
+        // Preserve the HTTP error status when the result is available before streaming.
+        let value = count(slot).await.map_err(|e| invalid(e.to_string()))?;
+        let _ = sender.send(value.to_string().into_bytes());
+    } else {
+        tokio::spawn(async move {
+            let slot = tokio::select! {
+                biased;
+                () = sender.closed() => return,
+                slot = reservation => slot,
+            };
+            let value = count(slot).await.unwrap_or_else(|e| invalid(e.to_string()).1.into_inner());
+            let _ = sender.send(value.to_string().into_bytes());
+        });
+    }
+    Ok((ContentType::JSON, ByteStream::from(response_bytes(rx, false))))
 }
 
 #[post("/messages", format = "json", data = "<body>")]
@@ -85,9 +120,21 @@ pub async fn messages(
     chat: &State<ChatState>,
     info: &RequestInfo,
     reviewer: &State<Option<Reviewer>>,
+    search_provider: &State<Option<Arc<dyn SearchProvider>>>,
     dashboard: &State<Dashboard>,
-) -> Result<(ContentType, ByteStream<UnboundedReceiverStream<Vec<u8>>>), Error> {
-    let input = parse(body, chat, false).await?;
+) -> Result<(ContentType, ByteStream<impl Stream<Item = Vec<u8>> + Send>), Error> {
+    let mut input = parse(body, chat, false).await?;
+    let search = match input.search.take() {
+        Some(search) => {
+            let provider = search_provider
+                .inner()
+                .clone()
+                .ok_or_else(|| invalid("web search is disabled on this server".into()))?;
+            Some((provider, search))
+        },
+        None => None,
+    };
+    let reservation = chat.pool.reserve().ok_or_else(overloaded)?;
     let (sender, rx) = mpsc::unbounded_channel();
     let content_type = if input.stream {
         ContentType::EventStream
@@ -100,35 +147,72 @@ pub async fn messages(
         id: format!("msg_{}", info.id),
         emitted: 0,
     };
-    let reviewer = reviewer.inner().clone();
+    let stream = input.stream;
+    let mut reviewer = reviewer.inner().clone();
     let turn = dashboard.queue(Api::Anthropic);
-    let session = Arc::clone(&chat.session);
     let prefix_cache = chat.prefix_cache;
+    // Establish the branch before spawning. Task scheduling can reorder turns.
+    let history = reviewer
+        .as_ref()
+        .filter(|_| search.is_none())
+        .map(|r| r.history.begin(input.session.as_deref(), input.review.as_ref(), &input.messages))
+        .unwrap_or_default();
     tokio::spawn(async move {
-        if let Err(error) = generate(session, prefix_cache, input, reviewer, turn, &mut output).await {
+        let slot = tokio::select! {
+            biased;
+            () = output.sender.closed() => return,
+            slot = reservation => Arc::new(slot),
+        };
+        if let Some((provider, search)) = search {
+            run_search(provider, search, input.model, turn, output).await;
+            return;
+        }
+        if let Some(reviewer) = &mut reviewer {
+            reviewer.slot = Some(slot.clone());
+        }
+        if let Err(error) = generate(&slot, prefix_cache, input, reviewer, history, turn, &mut output).await {
             output.error(&error);
         }
     });
-    Ok((content_type, ByteStream::from(UnboundedReceiverStream::new(rx))))
+    Ok((content_type, ByteStream::from(response_bytes(rx, stream))))
+}
+
+async fn run_search(
+    provider: Arc<dyn SearchProvider>,
+    search: SearchRequest,
+    model: String,
+    mut turn: Turn,
+    mut output: Output,
+) {
+    turn.activate();
+    output.start(&model);
+    let results = tokio::select! {
+        biased;
+        () = output.sender.closed() => return,
+        results = provider.search(&search) => results,
+    };
+    output.finish(&response::search_message(&output.id, &model, &search, results));
+    turn.finish(None);
 }
 
 async fn generate(
-    session: Arc<Mutex<ChatSession>>,
+    slot: &ChatSlot,
     prefix_cache: bool,
     mut input: Input,
     reviewer: Option<Reviewer>,
+    history: (Option<review::TurnToken>, Option<review::Intent>),
     mut turn: Turn,
     out: &mut Output,
 ) -> Result<(), String> {
-    let session = tokio::select! {
-        guard = session.lock() => guard,
-        () = out.sender.closed() => return Ok(()),
-    };
     turn.activate();
     let tools = !input.tool_names.is_empty();
-    let intent = input.review.as_ref().and_then(|_| review::user_request(&input.messages));
-    let messages =
-        prepare_input(&session, std::mem::take(&mut input.messages), prefix_cache).await.map_err(|e| e.to_string())?;
+    let (token, previous) = history;
+    let intent = input.review.as_mut().and_then(|review| review.prepare(&input.messages, previous));
+    let (session, messages) =
+        prepare_chat(slot, std::mem::take(&mut input.messages), prefix_cache).await.map_err(|e| e.to_string())?;
+    if out.sender.is_closed() {
+        return Ok(());
+    }
     out.start(&input.model);
     let stream = session.reply_with_stream(messages, input.config.clone()).await;
     let mut last = None;
@@ -162,15 +246,24 @@ async fn generate(
             }) => {},
             Some(ChatSessionStreamChunk::Error {
                 error,
-            }) => return Err(error.to_string()),
+            }) => {
+                cancel_and_drain(&stream).await;
+                return Err(error.to_string());
+            },
         }
     }
-    drop(session);
     let reply = last.ok_or("No reply generated")?;
     let mut msg = response::message(&input, &reply, &out.id)?;
-    if let Some(review) = input.review {
-        msg["safeguard_results"] =
-            review.evaluate(&turn, reviewer.as_ref(), intent.as_ref(), msg["content"].as_array().unwrap()).await;
+    if let Some(review) = &mut input.review {
+        let content = msg["content"].as_array().unwrap();
+        let results = review.evaluate(&turn, reviewer.as_ref(), intent.as_ref(), content, Some(&out.sender)).await;
+        if out.sender.is_closed() {
+            return Ok(());
+        }
+        if let Some(reviewer) = reviewer {
+            reviewer.history.remember(token, review, intent.as_ref(), content);
+        }
+        msg["safeguard_results"] = results;
     }
     turn.finish(Some(&reply.stats));
     out.finish(&msg);

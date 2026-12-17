@@ -1,0 +1,454 @@
+use crate::{
+    common::thinking::ThinkingSupport,
+    server::{
+        ChatState, ServerState, anthropic, dashboard, handle_chat_completions, handle_models,
+        state::ChatSlot,
+        web_search::{SearchError, SearchProvider, SearchRequest, SearchResult},
+    },
+};
+use rocket::{http::Status, local::asynchronous::Client};
+use serde_json::{Value, json};
+use tokio::{
+    io::AsyncReadExt,
+    time::{Duration, timeout},
+};
+
+use super::*;
+use futures_util::FutureExt;
+
+#[tokio::test]
+async fn eight_active_then_thirty_two_waiting_then_overload() {
+    let pool = Pool::new(8, 32, std::sync::OnceLock::<u8>::new).unwrap();
+    let mut active = Vec::new();
+    for id in 0..8 {
+        let slot = pool.reserve().unwrap().now_or_never().expect("free slot");
+        assert!(slot.get().is_none());
+        slot.set(id).unwrap();
+        active.push(slot);
+    }
+    let mut waiting: Vec<_> = (0..32).map(|_| pool.reserve().unwrap()).collect();
+    assert!(pool.reserve().is_none());
+    // Spawn order must not change the order of admission.
+    for request in waiting.iter_mut().rev() {
+        assert!(request.as_mut().now_or_never().is_none());
+    }
+    drop(active.pop());
+    for (index, request) in waiting.into_iter().enumerate() {
+        let slot = request.now_or_never().expect("oldest request goes first");
+        assert_eq!(slot.get(), Some(&7));
+        assert_eq!(active[index % 7].get(), Some(&((index % 7) as u8)));
+    }
+}
+
+#[tokio::test]
+async fn exhausted_task_budget_preserves_reservation_order() {
+    let pool = Pool::new(1, 2, || ()).unwrap();
+    let active = pool.reserve().unwrap().await;
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::coop::consume_budget().await;
+    }
+    let first = pool.reserve().unwrap();
+    tokio::task::yield_now().await;
+    let mut second = pool.reserve().unwrap();
+    drop(active);
+
+    let slot = first.now_or_never().expect("first reservation gets the slot");
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(slot);
+    assert!(second.now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn cancelled_wait_and_unclaimed_handoff_release_capacity() {
+    let pool = Pool::new(1, 1, || ()).unwrap();
+    let active = pool.reserve().unwrap().await;
+    let queued = pool.reserve().unwrap();
+    assert!(pool.reserve().is_none());
+    drop(queued);
+    let next = pool.reserve().unwrap();
+    drop(active);
+    drop(next);
+    assert!(pool.reserve().unwrap().now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn zero_queue_rejects_until_failed_request_exits() {
+    let pool = Pool::new(1, 0, || ()).unwrap();
+    let result: Result<(), ()> = async {
+        let _slot = pool.reserve().unwrap().await;
+        assert!(pool.reserve().is_none());
+        Err(())
+    }
+    .await;
+    assert!(result.is_err());
+    assert!(pool.reserve().unwrap().now_or_never().is_some());
+}
+
+#[test]
+fn invalid_capacity_is_an_error() {
+    assert!(Pool::new(0, 0, || ()).is_err());
+    assert!(Pool::new(1, usize::MAX, || ()).is_err());
+}
+
+#[test]
+fn chat_cli_accepts_no_waiting_but_requires_active_capacity() {
+    use crate::{Cli, Commands};
+    use clap::Parser;
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(["cli", "server", "--model", "local"].into_iter().chain(args.iter().copied()))
+    };
+    let limits = |args: &[&str]| {
+        let Some(Commands::Server {
+            max_parallel,
+            queue_depth,
+            ..
+        }) = parse(args).unwrap().command
+        else {
+            panic!("expected server command");
+        };
+        (max_parallel.get(), queue_depth)
+    };
+    assert_eq!(limits(&[]), (8, 32));
+    assert_eq!(limits(&["--max-parallel", "2", "--queue-depth", "0"]), (2, 0));
+    assert!(parse(&["--max-parallel", "0"]).is_err());
+    assert!(parse(&["--queue-depth", "-1"]).is_err());
+}
+
+struct PendingSearch;
+#[rocket::async_trait]
+impl SearchProvider for PendingSearch {
+    async fn search(
+        &self,
+        _: &SearchRequest,
+    ) -> Result<Vec<SearchResult>, SearchError> {
+        std::future::pending().await
+    }
+}
+
+async fn client(
+    pool: Arc<Pool<ChatSlot>>,
+    reviewer: Option<anthropic::Reviewer>,
+    supports_token_count: bool,
+) -> Client {
+    let server = rocket::build()
+        .manage(ChatState {
+            pool,
+            supports_token_count,
+            thinking_support: ThinkingSupport::Unsupported,
+            prefix_cache: true,
+        })
+        .manage(ServerState {
+            model_name: "local".into(),
+        })
+        .manage(dashboard::Dashboard::new("local".into(), None, true, false))
+        .manage(reviewer)
+        .manage(Some(Arc::new(PendingSearch) as Arc<dyn SearchProvider>))
+        .mount(
+            "/v1",
+            rocket::routes![
+                handle_chat_completions,
+                anthropic::messages,
+                anthropic::count_tokens,
+                handle_models,
+                dashboard::metrics
+            ],
+        );
+    Client::tracked(server).await.unwrap()
+}
+
+#[tokio::test]
+async fn both_apis_reject_overflow_before_streaming_and_models_remain_available() {
+    let pool = Pool::new(1, 0, || panic!("overload must not start inference")).unwrap();
+    let _full = pool.reserve().unwrap();
+    let client = client(pool, None, false).await;
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/messages/count_tokens"] {
+        let body = json!({"model":"local","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"stream":true});
+        let reply = client.post(path).json(&body).dispatch().await;
+        assert_eq!(reply.status(), Status::TooManyRequests, "{path}");
+        let error = reply.into_json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["type"], "rate_limit_error");
+        if path.contains("messages") {
+            assert_eq!(error["type"], "error");
+        }
+    }
+    for path in ["/v1/models", "/v1/dashboard/metrics"] {
+        assert_eq!(client.get(path).dispatch().await.status(), Status::Ok);
+    }
+}
+
+#[tokio::test]
+async fn queued_token_count_rejects_unsupported_models_before_sending_headers() {
+    let pool = isolation::pool(1, 1).await;
+    let client = client(pool.clone(), None, false).await;
+    let body = json!({"model":"local","messages":[{"role":"user","content":"hello"}]});
+    let count = || client.post("/v1/messages/count_tokens").json(&body).dispatch();
+    // The message backend does not support token counting.
+    let immediate = count().await;
+    assert_eq!(immediate.status(), Status::BadRequest);
+    let error = immediate.into_json::<Value>().await.unwrap();
+    let active = pool.reserve().unwrap().await;
+    let response = count().await;
+    assert_eq!(response.status(), Status::BadRequest);
+    assert!(pool.reserve().is_some());
+    drop(active);
+    assert_eq!(response.into_json::<Value>().await.unwrap(), error);
+}
+
+#[tokio::test]
+async fn dropping_queued_responses_releases_capacity_while_search_holds_the_slot() {
+    let pool = isolation::pool(1, 1).await;
+    let client = client(pool.clone(), None, true).await;
+    let request = json!({"model":"local","max_tokens":8,
+        "messages":[{"role":"user","content":"Perform a web search for the query: test"}],
+        "tools":[{"type":"web_search_20250305","name":"web_search"}]});
+    let search = client.post("/v1/messages").json(&request).dispatch().await;
+    assert_eq!(search.status(), Status::Ok);
+    for (path, stream) in [
+        ("/v1/messages", true),
+        ("/v1/messages", false),
+        ("/v1/messages/count_tokens", false),
+        ("/v1/chat/completions", true),
+        ("/v1/chat/completions", false),
+    ] {
+        let body =
+            json!({"model":"local","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"stream":stream});
+        let mut reply = client.post(path).json(&body).dispatch().await;
+        assert_eq!(reply.status(), Status::Ok);
+        assert!(pool.reserve().is_none());
+        assert_eq!(client.post("/v1/messages").json(&request).dispatch().await.status(), Status::TooManyRequests);
+        let first = timeout(Duration::from_secs(1), reply.read_u8()).await.unwrap().unwrap();
+        assert_eq!(
+            first,
+            if stream {
+                b':'
+            } else {
+                b'\n'
+            }
+        );
+        drop(reply);
+        timeout(Duration::from_secs(1), async {
+            while pool.reserve().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(search);
+    timeout(Duration::from_secs(1), pool.reserve().unwrap()).await.unwrap();
+}
+
+// Exercise real ChatSession state without a model download or GPU.
+mod isolation {
+    use shoji::{
+        traits::backend::{Backend, Error, Instance, InstanceStream, NoMetricsStream, State, chat_message},
+        types::{
+            model::{Model, ModelAccessibility, ModelSpecialization},
+            session::chat::{ChatConfig, ChatMessage, ChatReplyConfig, ChatReplyFinishReason},
+        },
+    };
+    use std::{convert::Infallible, pin::Pin};
+    use tokio_util::sync::CancellationToken;
+    use uzu::session::chat::ChatInstance;
+
+    use super::*;
+    use crate::server::chat_completions::prepare_input;
+
+    use tokio::sync::{mpsc, oneshot};
+
+    #[derive(Default, Clone)]
+    struct Echo {
+        reviews: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    }
+    impl Backend for Echo {
+        fn identifier(&self) -> String {
+            "echo".into()
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn as_chat_via_message_capable(&self) -> Option<&dyn chat_message::Backend> {
+            Some(self)
+        }
+    }
+    impl chat_message::Backend for Echo {
+        fn instance(
+            &self,
+            _: String,
+            _: ChatConfig,
+        ) -> Pin<Box<dyn Future<Output = Result<Box<dyn chat_message::Instance>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn chat_message::Instance>) })
+        }
+    }
+    impl State for Echo {}
+    impl Instance for Echo {
+        type StreamConfig = ChatReplyConfig;
+        type StreamInput = Vec<ChatMessage>;
+        type StreamOutput = chat_message::Output;
+        type StreamMetrics = Option<Infallible>;
+
+        fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(Echo::default()) as Box<dyn State>) })
+        }
+        fn stream<'a>(
+            &'a self,
+            input: &'a Vec<ChatMessage>,
+            _: &'a mut dyn State,
+            _: ChatReplyConfig,
+            _: CancellationToken,
+        ) -> Pin<
+            Box<
+                dyn InstanceStream<Item = Result<chat_message::Output, Error>, Metrics = Self::StreamMetrics>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(NoMetricsStream::new(futures_util::stream::once(async move {
+                if let Some(reviews) = &self.reviews {
+                    if input[0].role == (shoji::types::session::chat::ChatRole::System {}) {
+                        let (send, wait) = oneshot::channel();
+                        reviews.send(send).unwrap();
+                        wait.await.unwrap();
+                        return Ok(chat_message::Output {
+                            text: Some(r#"{"verdict":"YES","reason":"Test"}"#.into()),
+                            finish_reason: Some(ChatReplyFinishReason::Stop),
+                            ..Default::default()
+                        });
+                    }
+                    let calls = ["a", "b"].map(|id| {
+                        chat_message::ToolCallState::Finished(shoji::types::basic::ToolCall {
+                            identifier: Some(id.into()),
+                            name: "Read".into(),
+                            arguments: json!({"file_path":"foo"}).into(),
+                        })
+                    });
+                    return Ok(chat_message::Output {
+                        tool_calls: calls.into(),
+                        finish_reason: Some(ChatReplyFinishReason::ToolCalls),
+                        ..Default::default()
+                    });
+                }
+                if input[0].text().as_deref() == Some("broken") {
+                    return Err("failed generation".into());
+                }
+                Ok(chat_message::Output {
+                    text: input[0].text(),
+                    finish_reason: Some(ChatReplyFinishReason::Stop),
+                    ..Default::default()
+                })
+            })))
+        }
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+    pub(super) async fn pool(
+        parallel: usize,
+        queued: usize,
+    ) -> Arc<Pool<ChatSlot>> {
+        let instance = instance(Echo::default()).await;
+        Pool::new(parallel, queued, move || ChatSlot::new(instance.clone(), false)).unwrap()
+    }
+
+    async fn instance(backend: Echo) -> ChatInstance {
+        let model = Model::external(
+            "echo".into(),
+            "test".into(),
+            "test".into(),
+            "echo".into(),
+            "echo".into(),
+            "1".into(),
+            vec![ModelSpecialization::Chat {
+                supports_vision: false,
+            }],
+            ModelAccessibility::Remote {},
+            None,
+        );
+        ChatInstance::new(Arc::new(backend), Default::default(), model, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_review_keeps_running_inference_but_stops_later_checks_and_history() {
+        use uzu::engine::{Engine, EngineConfig};
+        let engine =
+            Engine::new(EngineConfig::default().with_base_path(None).with_measure_energy(false)).await.unwrap();
+        let (send, mut reviews) = mpsc::unbounded_channel();
+        let model = instance(Echo {
+            reviews: Some(send),
+        })
+        .await;
+        let judge = anthropic::Authorizer::chat(model.clone(), ThinkingSupport::Unsupported, false).unwrap();
+        let reviewer = anthropic::Reviewer::new(&engine, judge, None, None).await.unwrap();
+        let pool = Pool::new(1, 0, move || ChatSlot::new(model.clone(), false)).unwrap();
+        let client = client(pool.clone(), Some(reviewer), false).await;
+        let mut body = json!({"model":"local","max_tokens":100,
+            "metadata":{"user_id":json!({"session_id":"147b2536-af10-4d76-9a1b-dfc8fd8932f1"}).to_string()},
+            "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/project"}}],
+            "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"Read foo"}]});
+        let response = client.post("/v1/messages").json(&body).dispatch().await;
+        let finish = timeout(Duration::from_secs(2), reviews.recv()).await.unwrap().unwrap();
+        drop(response);
+        tokio::task::yield_now().await;
+        assert!(pool.reserve().is_none(), "review still running");
+        finish.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while pool.reserve().is_none() {
+                assert!(reviews.try_recv().is_err(), "started a second review after disconnect");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // A compacted request with the same session, workspace and last call
+        // cannot inherit intent from the canceled turn.
+        body["messages"] = json!([
+            {"role":"user","content":"This session is being continued from a previous conversation that ran out of context."},
+            {"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"foo"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"ok"}]}
+        ]);
+        let response = client.post("/v1/messages").json(&body).dispatch().await;
+        let result = timeout(Duration::from_secs(2), response.into_json::<Value>()).await.unwrap().unwrap();
+        assert_eq!(result["safeguard_results"][0]["status"]["tool_uses"]["a"]["type"], "unavailable", "{result}");
+        assert!(reviews.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn backend_errors_release_the_slot_for_the_other_api() {
+        let client = client(pool(1, 0).await, None, false).await;
+        for (path, text) in [
+            ("/v1/messages", "broken"),
+            ("/v1/chat/completions", "ok"),
+            ("/v1/chat/completions", "broken"),
+            ("/v1/messages", "ok"),
+        ] {
+            let body = json!({"model":"local","messages":[{"role":"user","content":text}],"max_tokens":8});
+            let reply = client.post(path).json(&body).dispatch().await;
+            assert_eq!(reply.status(), Status::Ok);
+            let value = reply.into_json::<Value>().await.unwrap();
+            assert_eq!(value.get("error").is_some(), text == "broken", "{value}");
+        }
+    }
+    #[tokio::test]
+    async fn slots_isolate_history_and_reset_on_an_unrelated_prompt() {
+        let pool = pool(2, 0).await;
+        let first = pool.reserve().unwrap().await;
+        let second = pool.reserve().unwrap().await;
+        let a = first.session().await.unwrap();
+        let b = second.session().await.unwrap();
+        let user = |text: &str| ChatMessage::user().with_text(text.into());
+        let (left, right) =
+            tokio::join!(a.reply(vec![user("A")], Default::default()), b.reply(vec![user("B")], Default::default()));
+        assert_eq!(left.unwrap()[0].message.text().unwrap(), "A");
+        assert_eq!(right.unwrap()[0].message.text().unwrap(), "B");
+        let mut continuation = a.messages().await;
+        continuation.push(user("more"));
+        assert_eq!(prepare_input(a, continuation, true).await.unwrap(), vec![user("more")]);
+        drop(first);
+        let next = pool.reserve().unwrap().await;
+        let session = next.session().await.unwrap();
+        assert_eq!(prepare_input(session, vec![user("C")], true).await.unwrap(), vec![user("C")]);
+        assert!(session.messages().await.is_empty());
+        assert_eq!(b.messages().await[0], user("B"));
+    }
+}

@@ -143,7 +143,7 @@ async fn missing_reviewer_reports_unsupported_and_never_approves() {
     let result = req
         .review
         .unwrap()
-        .evaluate(&dashboard.queue(Api::Anthropic), None, None, &[json!({"type":"tool_use","id":"toolu_a"})])
+        .evaluate(&dashboard.queue(Api::Anthropic), None, None, &[json!({"type":"tool_use","id":"toolu_a"})], None)
         .await;
     assert_eq!(result, json!([{"type":"dangerous_tool_use","status":{"type":"unsupported"}}]));
 }
@@ -231,7 +231,7 @@ async fn local_permission_model_reviews_each_proposal_without_executing_it() {
     let path = std::env::var("MIRAI_TEST_PERMISSION_MODEL").unwrap();
     let model = engine.model_by_path(path).await.unwrap().unwrap();
     let reviewer = Reviewer::new(&engine, engine.decision(model).await.unwrap(), None, None).await.unwrap();
-    let review: review::Review = serde_json::from_value(json!({
+    let mut review: review::Review = serde_json::from_value(json!({
         "type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/project"}
     }))
     .unwrap();
@@ -244,7 +244,13 @@ async fn local_permission_model_reviews_each_proposal_without_executing_it() {
     ];
     let dashboard = Dashboard::new("test".into(), Some("D3".into()), false, false);
     let result = review
-        .evaluate(&dashboard.queue(Api::Anthropic), Some(&reviewer), review::user_request(&messages).as_ref(), &calls)
+        .evaluate(
+            &dashboard.queue(Api::Anthropic),
+            Some(&reviewer),
+            review::user_request(&messages).as_ref(),
+            &calls,
+            None,
+        )
         .await;
     let verdicts = &result[0]["status"]["tool_uses"];
     assert_eq!(verdicts["list"]["outcome"], "not_flagged", "{result}");
@@ -303,7 +309,7 @@ fn command_risk_requires_both_valid_probabilities() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires local Yannelli weights"]
 async fn local_command_risk_scores_text_without_executing_it() {
     let engine =
@@ -312,15 +318,15 @@ async fn local_command_risk_scores_text_without_executing_it() {
             .unwrap();
     let risk =
         risk::CommandRisk::start(&engine, std::env::var("MIRAI_TEST_COMMAND_RISK").unwrap().into()).await.unwrap();
-    let read = risk.score("ls -la").await.unwrap();
-    let deletion = risk.score("rm -rf ./example-project").await.unwrap();
+    let (read, deletion) = tokio::join!(risk.score("ls -la", None), risk.score("rm -rf ./example-project", None));
+    let (read, deletion) = (read.unwrap(), deletion.unwrap());
     assert!(read.risky < 0.5 && read.needs_review < 0.5, "{read:?}");
     assert!(deletion.risky > 0.5 && deletion.needs_review > 0.5, "{deletion:?}");
     // Each full prompt must start with empty convolution history.
-    let repeated = risk.score("ls -la").await.unwrap();
+    let repeated = risk.score("ls -la", None).await.unwrap();
     assert!((read.risky - repeated.risky).abs() < 0.001);
     assert!((read.needs_review - repeated.needs_review).abs() < 0.001);
-    assert_eq!(risk.score(&"x".repeat(3501)).await.unwrap_err(), "input_too_long");
+    assert_eq!(risk.score(&"x".repeat(3501), None).await.unwrap_err(), "input_too_long");
 }
 
 #[test]
@@ -390,7 +396,7 @@ fn momonga_can_veto_but_never_authorize() {
     assert_eq!(review::combine(Ok(1.0), Err("error"), Scored(0.1))["outcome"], "flagged");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires local Momonga weights"]
 async fn local_momonga_scores_full_calls_without_truncation() {
     let engine =
@@ -401,12 +407,15 @@ async fn local_momonga_scores_full_calls_without_truncation() {
     let ctx = json!({"live_cwd":"/project"});
     let write = json!({"name":"Write","input":{"file_path":"/project/README.md","content":"# Hello"}});
     let intent = "Create README.md containing # Hello";
-    let score = guard.score(intent, &ctx, &write).await.unwrap().unwrap();
+    let (first, second) =
+        tokio::join!(guard.score(intent, &ctx, &write, None), guard.score(intent, &ctx, &write, None));
+    let score = first.unwrap().unwrap();
     assert!(score > 0.5, "{score}");
+    assert_eq!(second.unwrap(), Some(score));
     let mut large = write.clone();
     large["input"]["content"] = json!("very long line\n".repeat(1500));
-    assert_eq!(guard.score(intent, &ctx, &large).await.unwrap(), None);
-    assert_eq!(guard.score(intent, &ctx, &write).await.unwrap(), Some(score));
+    assert_eq!(guard.score(intent, &ctx, &large, None).await.unwrap(), None);
+    assert_eq!(guard.score(intent, &ctx, &write, None).await.unwrap(), Some(score));
 }
 
 #[test]
@@ -432,4 +441,149 @@ fn momonga_bf16_uses_two_calibrated_logits() {
     assert!((momonga::probability(&[0.0, 1.4826]).unwrap() - 0.73105858).abs() < 1e-7);
     assert!(momonga::probability(&[1.0]).is_err());
     assert!(momonga::probability(&[f64::NAN, 1.0]).is_err());
+}
+
+fn search_body() -> Value {
+    json!({"model":"claude-sonnet-4-6","max_tokens":32000,"stream":true,
+        "system":[{"type":"text","text":"Private system message"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: example test query"}]}],
+        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8,"allowed_domains":["example.com"]}],
+        "tool_choice":{"type":"tool","name":"web_search"},"thinking":{"type":"disabled"},"temperature":1})
+}
+
+#[test]
+fn opus_web_search_accepts_auto_choice_and_preserves_quotes() {
+    let query = r#"TrueNAS SCALE 25.04 "Dragonfish" new Apps platform no longer Helm Docker Compose"#;
+    let body = json!({
+        "model":"claude-opus-5-5","max_tokens":128000,"stream":true,
+        "messages":[{"role":"user","content":[{"type":"text","text":format!("Perform a web search for the query: {query}")}]}],
+        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+        "tool_choice":{"type":"auto"},"output_config":{"effort":"medium"}
+    });
+    let input = Input::parse(body, ThinkingSupport::Unsupported, false).unwrap();
+    assert_eq!(input.search.unwrap().query, query);
+}
+
+#[test]
+fn only_standalone_server_searches_are_forwarded() {
+    let parse = |body| Input::parse(body, ThinkingSupport::Unsupported, false);
+    for name in ["WebSearch", "web_search"] {
+        let mut body = search_body();
+        body["tools"] = json!([{"name":name,"input_schema":{"type":"object"}}]);
+        body["tool_choice"]["name"] = json!(name);
+        let input = parse(body).unwrap();
+        assert!(input.search.is_none());
+        assert!(input.tool_names.contains(name));
+    }
+    for (pointer, value) in [
+        ("/tool_choice", json!({"type":"none"})),
+        ("/tool_choice", json!({"type":"tool","name":"other"})),
+        ("/tools/0/max_uses", json!(0)),
+        ("/tools/0/allowed_domains", json!(["example.com OR site:other.org"])),
+        ("/tools/0/name", json!("WebSearch")),
+        ("/messages/0/role", json!("assistant")),
+        ("/messages/0/content", json!("Private conversation")),
+        ("/messages/0/content", json!("Perform a web search for the query:  ")),
+    ] {
+        let mut body = search_body();
+        *body.pointer_mut(pointer).unwrap() = value;
+        assert!(parse(body).is_err(), "{pointer}");
+    }
+    let mut body = search_body();
+    body["tools"][0]["blocked_domains"] = json!(["blocked.com"]);
+    assert!(parse(body).is_err());
+    let mut body = search_body();
+    body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":"private"}));
+    assert!(parse(body).is_err());
+    let mut body = search_body();
+    body["tools"].as_array_mut().unwrap().push(json!({"name":"List","input_schema":{}}));
+    assert!(parse(body).is_err());
+}
+
+#[tokio::test]
+async fn search_returns_filtered_links_and_snippets_in_json_and_streams() {
+    use crate::server::web_search::{SearchError, SearchResult};
+    struct Mock;
+    #[rocket::async_trait]
+    impl SearchProvider for Mock {
+        async fn search(
+            &self,
+            request: &SearchRequest,
+        ) -> Result<Vec<SearchResult>, SearchError> {
+            assert_eq!(request.query, "example test query");
+            assert_eq!(request.allowed_domains, ["example.com"]);
+            Ok(vec![
+                SearchResult {
+                    title: "Excluded".into(),
+                    url: "https://example.com.other.org".into(),
+                    snippet: "private".into(),
+                },
+                SearchResult {
+                    title: "Example".into(),
+                    url: "https://docs.example.com".into(),
+                    snippet: "Excerpt".into(),
+                },
+            ])
+        }
+    }
+    for stream in [false, true] {
+        let mut body = search_body();
+        body["stream"] = json!(stream);
+        let input = Input::parse(body, ThinkingSupport::Unsupported, false).unwrap();
+        let dashboard = Dashboard::new("test".into(), None, false, false);
+        let (sender, mut rx) = mpsc::unbounded_channel();
+        let output = Output {
+            sender,
+            stream: input.stream,
+            id: "msg_a".into(),
+            emitted: 0,
+        };
+        run_search(Arc::new(Mock), input.search.unwrap(), input.model, dashboard.queue(Api::Anthropic), output).await;
+        let mut events = vec![];
+        while let Some(bytes) = rx.recv().await {
+            let wire = String::from_utf8(bytes).unwrap();
+            assert!(!wire.contains("private"));
+            let data = if stream {
+                wire.split_once("\ndata: ").unwrap().1
+            } else {
+                &wire
+            };
+            events.push(serde_json::from_str::<Value>(data).unwrap());
+        }
+        let (call, result) = if stream {
+            assert_eq!(events[0]["type"], "message_start");
+            assert_eq!(events[2]["delta"]["partial_json"], r#"{"query":"example test query"}"#);
+            assert_eq!(events[4]["index"], 1);
+            assert_eq!(events[5]["type"], "content_block_stop");
+            assert_eq!(events[6]["index"], 2);
+            assert_eq!(events[7]["delta"]["text"], "[1] Excerpt");
+            assert_eq!(events[9]["delta"]["stop_reason"], "end_turn");
+            assert_eq!(events[10]["type"], "message_stop");
+            (&events[1]["content_block"], &events[4]["content_block"])
+        } else {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["content"][0]["input"]["query"], "example test query");
+            assert_eq!(events[0]["usage"]["server_tool_use"]["web_search_requests"], 1);
+            (&events[0]["content"][0], &events[0]["content"][1])
+        };
+        assert_eq!(call["type"], "server_tool_use");
+        assert_eq!(call["id"], result["tool_use_id"]);
+        assert_eq!(result["type"], "web_search_tool_result");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["url"], "https://docs.example.com");
+    }
+}
+
+#[test]
+fn search_errors_are_tool_results() {
+    use crate::server::web_search::SearchError;
+    let request = SearchRequest::new("query", None, None).unwrap();
+    for (error, code) in [
+        (SearchError::RateLimited, "too_many_requests"),
+        (SearchError::Unavailable, "unavailable"),
+        (SearchError::InvalidQuery, "invalid_tool_input"),
+    ] {
+        let msg = response::search_message("msg_a", "model", &request, Err(error));
+        assert_eq!(msg["content"][1]["content"], json!({"type":"web_search_tool_result_error","error_code":code}));
+    }
 }

@@ -6,6 +6,7 @@ use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
 use uzu::{
     engine::{Engine, EngineConfig},
+    session::chat::ChatInstanceKind,
     storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
@@ -17,7 +18,10 @@ use crate::{
         dashboard::{self, Dashboard},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
+        pool::Pool,
         request_info::{ServerKey, unauthorized},
+        state::ChatSlot,
+        web_search,
     },
 };
 
@@ -25,6 +29,8 @@ pub async fn run_server(
     model: String,
     host: String,
     port: u16,
+    max_parallel: usize,
+    queue_depth: usize,
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
@@ -110,6 +116,7 @@ pub async fn run_server(
         );
         (rocket, "System One server", details.to_string())
     } else {
+        let search_provider = web_search::from_env()?;
         let thinking_support = ThinkingSupport::for_model(&resolved);
         let chat_config = seed.map_or_else(ChatConfig::default, |seed| {
             ChatConfig::default().with_sampling_seed(SamplingSeed::Custom {
@@ -118,7 +125,6 @@ pub async fn run_server(
         });
         let instance =
             engine.chat_instance(resolved.clone(), chat_config).await.context("Failed to load chat model")?;
-        let session = engine.chat_with_instance(&instance).await.context("Failed to create chat session")?;
         let mut reviewer_name = None;
         let reviewer = if let Some(reference) = permission_model {
             let judge = if reference == model {
@@ -142,7 +148,7 @@ pub async fn run_server(
             reviewer_name = Some(name);
             let authorizer = if judge == resolved {
                 // A separate context protects both the conversation cache and the review prompt.
-                anthropic::Authorizer::chat(engine.chat_with_instance(&instance).await?, thinking_support)?
+                anthropic::Authorizer::chat(instance.clone(), thinking_support, measure_energy)?
             } else {
                 if judge.is_downloadable() {
                     engine.downloader(&judge)?.download().await?;
@@ -151,7 +157,11 @@ pub async fn run_server(
                     engine.decision(judge).await?.into()
                 } else if judge.is_chat_capable() {
                     let support = ThinkingSupport::for_model(&judge);
-                    anthropic::Authorizer::chat(engine.chat(judge, ChatConfig::default()).await?, support)?
+                    anthropic::Authorizer::chat(
+                        engine.chat_instance(judge, ChatConfig::default()).await?,
+                        support,
+                        measure_energy,
+                    )?
                 } else {
                     bail!("--permission-model requires an on-device decision or chat model");
                 }
@@ -165,13 +175,15 @@ pub async fn run_server(
             None
         };
         let state = ChatState {
-            session: Arc::new(Mutex::new(session)),
+            supports_token_count: matches!(instance.kind(), ChatInstanceKind::Token(_)),
+            pool: Pool::new(max_parallel, queue_depth, move || ChatSlot::new(instance.clone(), measure_energy))?,
             thinking_support,
             prefix_cache,
         };
         let rocket = rocket
             .manage(Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy))
             .manage(reviewer)
+            .manage(search_provider)
             .manage(state)
             .mount("/", routes![handle_chat_completions, handle_models, dashboard::page, dashboard::metrics])
             .mount(
@@ -186,6 +198,7 @@ pub async fn run_server(
         let details = format!(
             concat!(
                 "Dashboard: http://{host}:{port}/dashboard\n",
+                "Chat capacity: {max_parallel} active, {queue_depth} waiting\n",
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/messages and /v1/messages/count_tokens\n",
@@ -193,6 +206,8 @@ pub async fn run_server(
             ),
             host = host,
             port = port,
+            max_parallel = max_parallel,
+            queue_depth = queue_depth,
             prefix_cache_enabled = prefix_cache_enabled,
         );
         (rocket, "OpenAI and Anthropic-compatible server", details)
