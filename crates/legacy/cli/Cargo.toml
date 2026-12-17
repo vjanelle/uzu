@@ -75,4 +75,5 @@ security-framework = "3.7.0"
 workspace = true
 
 [dev-dependencies]
+tokenizers.workspace = true
 tokio-util.workspace = true

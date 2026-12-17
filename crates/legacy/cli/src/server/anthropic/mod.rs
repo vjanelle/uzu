@@ -169,16 +169,22 @@ pub async fn messages(
             run_search(provider, search, input.model, turn, output).await;
             return;
         }
-        let (slot, cache) = admission.route(
+        let (mut slot, cache) = admission.route(
             &input.messages,
             input.session.as_deref(),
             prefix_cache,
             Api::Anthropic,
             routing.as_deref(),
         );
-        let slot = Arc::new(slot);
         let mut turn = turn;
         turn.cache = Some(cache);
+        turn.activate();
+        tokio::select! {
+            biased;
+            () = output.sender.closed() => return,
+            _ = slot.restore(&input.messages, input.session.as_deref()) => (),
+        }
+        let slot = Arc::new(slot);
         if let Some(reviewer) = &mut reviewer {
             reviewer.slot = Some(slot.clone());
         }
@@ -216,7 +222,6 @@ async fn generate(
     mut turn: Turn,
     out: &mut Output,
 ) -> Result<(), String> {
-    turn.activate();
     let tools = !input.tool_names.is_empty();
     let (token, previous) = history;
     let intent = input.review.as_mut().and_then(|review| review.prepare(&input.messages, previous));

@@ -8,6 +8,7 @@ use rocket::{
 use uuid::Uuid;
 
 /// Incoming server credential, separate from all provider and registry credentials.
+#[derive(Clone)]
 pub struct ServerKey(Option<String>);
 
 impl ServerKey {

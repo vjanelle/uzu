@@ -184,6 +184,8 @@ async fn client_with_routes(
 ) -> Client {
     let server = rocket::build()
         .manage(ChatState {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            disk: None,
             pool,
             supports_token_count,
             thinking_support: ThinkingSupport::Unsupported,
@@ -871,4 +873,71 @@ mod isolation {
         assert!(session.messages().await.is_empty());
         assert_eq!(b.messages().await[0], user("B"));
     }
+}
+
+#[test]
+fn disk_cache_options_and_limits() {
+    use crate::{Cli, Commands, server::runner::budgets};
+    use clap::Parser;
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(["cli", "server", "--model", "local"].into_iter().chain(args.iter().copied()))
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Some(Commands::Server {
+            prefix_cache_disk_gib: 0,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse(&["--prefix-cache-disk-gib", "32"]).unwrap().command,
+        Some(Commands::Server {
+            prefix_cache_disk_gib: 32,
+            ..
+        })
+    ));
+    assert!(parse(&["--prefix-cache-disk-gib", "-1"]).is_err());
+    assert_eq!(budgets(false, 8192, 32).unwrap(), (0, 0));
+    assert_eq!(budgets(true, 0, 32).unwrap(), (0, 0));
+    assert_eq!(budgets(true, 8192, 0).unwrap(), (8192 << 20, 0));
+    assert_eq!(budgets(true, 8192, 32).unwrap(), (8192 << 20, 32 << 30));
+    assert!(budgets(true, 8192, u64::MAX).is_err());
+}
+
+#[tokio::test]
+async fn disk_cache_drain_waits_for_queue_and_last_review() {
+    let pool = Pool::new(1, 2, || ()).unwrap();
+    let slot = pool.reserve().unwrap().await;
+    let review = slot.hold();
+    let waiting = pool.reserve().unwrap();
+    let mut drain = Box::pin(pool.drain());
+    assert!(drain.as_mut().now_or_never().is_none());
+    assert!(pool.reserve().is_none());
+    drop(slot);
+    assert!(drain.as_mut().now_or_never().is_none());
+    drop(review);
+    let second = waiting.await;
+    assert!(drain.as_mut().now_or_never().is_none());
+    drop(second);
+    timeout(Duration::from_secs(1), drain).await.unwrap();
+}
+
+#[tokio::test]
+async fn disk_cache_victims_leave_the_lock_before_handoff() {
+    let victims = Arc::new(Mutex::new(Vec::new()));
+    let current = Arc::new(std::sync::OnceLock::<std::sync::Weak<Pool<usize>>>::new());
+    let mut pool = Pool::with_cache(1, 0, 2, |n: &usize| Some(*n), || 1).unwrap();
+    let received = victims.clone();
+    let owner = current.clone();
+    Arc::get_mut(&mut pool).unwrap().on_evict(move |value, bytes| {
+        assert!(owner.get().unwrap().upgrade().unwrap().slots.try_lock().is_ok());
+        received.lock().unwrap().push((value, bytes));
+    });
+    current.set(Arc::downgrade(&pool)).unwrap();
+    for size in [1, 1, 2, 3] {
+        let mut slot = pool.admit().unwrap().await.lease(|_| None::<()>);
+        slot.replace(size);
+    }
+    assert_eq!(*victims.lock().unwrap(), [(1, 1), (1, 1), (3, 3)]);
+    assert_eq!(pool.cache_stats().bytes, 2);
 }

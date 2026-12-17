@@ -60,6 +60,9 @@ enum Commands {
         /// Memory budget in MiB for idle prefix caches. Set 0 to retain no idle sessions.
         #[arg(long, default_value_t = 8192)]
         prefix_cache_mib: usize,
+        /// Maximum encrypted disk cache size in GiB. Set 0 to disable persistence.
+        #[arg(long, default_value_t = 0)]
+        prefix_cache_disk_gib: u64,
         /// Reuse a slot's state when the new prompt extends its history (enabled by default).
         #[arg(long = "prefix-cache", action = clap::ArgAction::SetTrue, conflicts_with = "no_prefix_cache")]
         prefix_cache: bool,
@@ -104,6 +107,7 @@ async fn run(cli: Cli) -> Result<()> {
             max_parallel,
             queue_depth,
             prefix_cache_mib,
+            prefix_cache_disk_gib,
             prefix_cache,
             no_prefix_cache,
             permission_model,
@@ -119,6 +123,7 @@ async fn run(cli: Cli) -> Result<()> {
                 max_parallel.get(),
                 queue_depth,
                 prefix_cache_mib,
+                prefix_cache_disk_gib,
                 (prefix_cache || !no_prefix_cache) && prefix_cache_mib > 0,
                 verbose_file_log,
                 cli.seed,

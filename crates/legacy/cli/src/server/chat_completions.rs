@@ -47,6 +47,8 @@ use crate::{
 };
 
 pub struct ChatState {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) disk: Option<super::disk_cache::worker::DiskCache>,
     pub(super) routing: Option<Arc<Routing>>,
     pub(super) pool: Arc<Pool<ChatSlot>>,
     pub(super) supports_token_count: bool,
@@ -860,7 +862,7 @@ async fn run_blocking(
     sender: mpsc::UnboundedSender<Vec<u8>>,
     mut log: RequestLog,
 ) {
-    let (slot, cache) = tokio::select! {
+    let (mut slot, cache) = tokio::select! {
         biased;
         () = sender.closed() => {
             log.fail("client disconnected");
@@ -870,6 +872,14 @@ async fn run_blocking(
     };
     log.turn.cache = Some(cache);
     log.turn.activate();
+    tokio::select! {
+        biased;
+        () = sender.closed() => {
+            log.fail("client disconnected");
+            return;
+        },
+        _ = slot.restore(&messages, None) => (),
+    }
     let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
@@ -990,7 +1000,7 @@ async fn run_stream(
     sender: mpsc::UnboundedSender<Event>,
     mut log: RequestLog,
 ) {
-    let (slot, cache) = tokio::select! {
+    let (mut slot, cache) = tokio::select! {
         biased;
         () = sender.closed() => {
             log.fail("client disconnected");
@@ -1001,6 +1011,14 @@ async fn run_stream(
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     log.turn.cache = Some(cache);
     log.turn.activate();
+    tokio::select! {
+        biased;
+        () = sender.closed() => {
+            log.fail("client disconnected");
+            return;
+        },
+        _ = slot.restore(&messages, None) => (),
+    }
     let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {

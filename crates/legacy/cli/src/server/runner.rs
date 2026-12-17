@@ -11,6 +11,13 @@ use uzu::{
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::disk_cache::{
+    DiskStore,
+    identity::{self, ArtifactGuard, Routing},
+    worker::DiskCache,
+};
+
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
@@ -25,6 +32,20 @@ use crate::{
     },
 };
 
+pub(super) fn budgets(
+    enabled: bool,
+    ram_mib: usize,
+    disk_gib: u64,
+) -> Result<(usize, u64)> {
+    if !enabled || ram_mib == 0 {
+        return Ok((0, 0));
+    }
+    Ok((
+        ram_mib.checked_mul(1 << 20).context("--prefix-cache-mib is too large")?,
+        disk_gib.checked_mul(1 << 30).context("--prefix-cache-disk-gib is too large")?,
+    ))
+}
+
 pub async fn run_server(
     model: String,
     host: String,
@@ -32,6 +53,7 @@ pub async fn run_server(
     max_parallel: usize,
     queue_depth: usize,
     prefix_cache_mib: usize,
+    prefix_cache_disk_gib: u64,
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
@@ -40,6 +62,8 @@ pub async fn run_server(
     momonga_model: Option<PathBuf>,
     measure_energy: bool,
 ) -> Result<()> {
+    let (budget, disk_limit) = budgets(prefix_cache, prefix_cache_mib, prefix_cache_disk_gib)?;
+    let prefix_cache = budget != 0;
     let key = match std::env::var("MIRAI_SERVER_API_KEY") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -124,8 +148,61 @@ pub async fn run_server(
                 seed,
             })
         });
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let guarded = if cfg!(target_os = "macos")
+            && disk_limit > 0
+            && resolved.is_on_device()
+            && resolved.identifier.rsplit('/').next() == Some("Qwen4-35B-A3B-M")
+            && rocket.state::<ServerKey>().unwrap().permits_disk(address)
+        {
+            engine.checkpoint(&resolved).await.ok().and_then(|checkpoint| {
+                let guard = ArtifactGuard::capture(checkpoint.path()).ok()?;
+                Some((checkpoint, guard))
+            })
+        } else {
+            None
+        };
         let instance =
             engine.chat_instance(resolved.clone(), chat_config).await.context("Failed to load chat model")?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let routing = if disk_limit == 0 {
+            None
+        } else if let Some((checkpoint, guard)) = guarded
+            && identity::eligible(&instance, rocket.state::<ServerKey>().unwrap(), address)
+        {
+            let instance = instance.clone();
+            let key = rocket.state::<ServerKey>().unwrap().clone();
+            let start = std::time::Instant::now();
+            let result = tokio::task::spawn_blocking(move || {
+                let _checkpoint = checkpoint;
+                let root = dirs::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join(".cache/uzu/prefix-cache");
+                #[cfg(not(test))]
+                let store = DiskStore::open(&root, disk_limit)?;
+                #[cfg(test)]
+                let store = DiskStore::open_for_test(&root, disk_limit, [123; 32])?;
+                Routing::new(&instance, &key, address, Arc::new(store), &guard)
+            })
+            .await;
+            match result {
+                Ok(Ok(routing)) => {
+                    tracing::info!(startup_ms = start.elapsed().as_millis(), "Disk prefix cache enabled");
+                    Some(Arc::new(routing))
+                },
+                Ok(Err(e)) => {
+                    tracing::warn!(reason = ?e.kind(), "Disk prefix cache disabled");
+                    None
+                },
+                Err(_) => {
+                    tracing::warn!("Disk prefix cache disabled after startup worker failure");
+                    None
+                },
+            }
+        } else {
+            tracing::warn!("Disk prefix cache disabled for this model, address or checkpoint");
+            None
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let routing = None;
         let mut reviewer_name = None;
         let reviewer = if let Some(reference) = permission_model {
             let judge = if reference == model {
@@ -176,19 +253,31 @@ pub async fn run_server(
             None
         };
         let supports_token_count = matches!(instance.kind(), ChatInstanceKind::Token(_));
-        let create = move || ChatSlot::new(instance.clone(), measure_energy);
-        let pool = if supports_token_count {
-            let budget = if prefix_cache {
-                prefix_cache_mib.checked_mul(1 << 20).context("--prefix-cache-mib is too large")?
-            } else {
-                0
-            };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let disk = routing.as_ref().map(|r| DiskCache::new(r.store.clone(), budget));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let worker = disk.clone();
+        let create = move || {
+            let slot = ChatSlot::new(instance.clone(), measure_energy);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(worker) = &worker {
+                return slot.with_disk(worker.clone());
+            }
+            slot
+        };
+        let mut pool = if supports_token_count {
             Pool::with_cache(max_parallel, queue_depth, budget, ChatSlot::prepare_for_cache, create)?
         } else {
             Pool::new(max_parallel, queue_depth, create)?
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(disk) = &disk {
+            disk.attach(&mut pool);
+        }
         let state = ChatState {
-            routing: None,
+            routing,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            disk,
             supports_token_count,
             pool,
             thinking_support,
@@ -256,9 +345,54 @@ pub async fn run_server(
         details = details,
     );
 
-    if let Err(error) = rocket.launch().await {
-        bail!("Server error: {error}");
+    let server = rocket.launch().await.map_err(|error| anyhow::anyhow!("Server error: {error}"))?;
+    if let Some(chat) = server.state::<ChatState>() {
+        chat.pool.drain().await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(disk) = &chat.disk {
+            disk.flush(&chat.pool, tokio::time::Instant::now() + Duration::from_secs(30)).await;
+            let stats = disk.stats();
+            tracing::info!(
+                written = stats.written,
+                unchanged = stats.unchanged,
+                skipped = stats.skipped,
+                "Disk prefix cache stopped"
+            );
+        }
     }
 
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Run in a temporary HOME with TEST_MODEL and a free loopback port"]
+async fn disk_cache_test_server() -> Result<()> {
+    let home = dirs::home_dir().context("Set HOME")?.canonicalize()?;
+    anyhow::ensure!(
+        home.starts_with("/private/tmp/") || home.starts_with(std::env::temp_dir().canonicalize()?),
+        "Use a temporary HOME"
+    );
+    let port: u16 = std::env::var("UZU_TEST_PORT")?.parse()?;
+    anyhow::ensure!(port > 0, "Use a dedicated temporary port");
+    let value = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let model = std::env::var("TEST_MODEL")?;
+    anyhow::ensure!(std::path::Path::new(&model).is_dir(), "Set TEST_MODEL to a local directory");
+    run_server(
+        model,
+        "127.0.0.1".into(),
+        port,
+        value("UZU_TEST_PARALLEL", "2").parse()?,
+        value("UZU_TEST_QUEUE_DEPTH", "32").parse()?,
+        value("UZU_TEST_RAM_MIB", "8192").parse()?,
+        value("UZU_TEST_DISK_GIB", "32").parse()?,
+        true,
+        false,
+        Some(42),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
 }

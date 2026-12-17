@@ -1,5 +1,8 @@
 //! One admission queue for both chat APIs. No lock spans inference.
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Result, ensure};
 use futures_util::{FutureExt, future::BoxFuture};
@@ -8,7 +11,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(super) struct Pool<T> {
     capacity: Arc<Semaphore>,
     active: Arc<Semaphore>,
-    slots: Mutex<Slots<T>>,
+    total: usize,
+    stopping: AtomicBool,
+    evict: Option<Box<dyn Fn(T, usize) + Send + Sync>>,
+    slots: Arc<Mutex<Slots<T>>>,
     prepare: fn(&T) -> Option<usize>,
     create: Box<dyn Fn() -> T + Send + Sync>,
 }
@@ -29,6 +35,19 @@ pub(super) struct CacheStats {
     pub evictions: usize,
 }
 
+// The shutdown worker can outlive the flush deadline. Release the idle
+// charge only when the worker releases its session.
+pub(super) struct IdleCharge<T> {
+    slots: Arc<Mutex<Slots<T>>>,
+    bytes: usize,
+}
+
+impl<T> Drop for IdleCharge<T> {
+    fn drop(&mut self) {
+        self.slots.lock().unwrap().used -= self.bytes;
+    }
+}
+
 pub(super) type Reservation<T> = BoxFuture<'static, Admission<T>>;
 
 pub(super) struct Admission<T> {
@@ -38,7 +57,7 @@ pub(super) struct Admission<T> {
 }
 
 pub(super) struct Lease<T> {
-    admission: Admission<T>,
+    admission: Arc<Admission<T>>,
     value: Option<T>,
     retain: bool,
 }
@@ -65,15 +84,48 @@ impl<T: Send + 'static> Pool<T> {
         Ok(Arc::new(Self {
             capacity: Arc::new(Semaphore::new(parallel + queued)),
             active: Arc::new(Semaphore::new(parallel)),
-            slots: Mutex::new(Slots {
+            total: parallel + queued,
+            stopping: AtomicBool::new(false),
+            evict: None,
+            slots: Arc::new(Mutex::new(Slots {
                 idle: Vec::new(),
                 used: 0,
                 budget,
                 evictions: 0,
-            }),
+            })),
             prepare,
             create: Box::new(create),
         }))
+    }
+
+    pub fn on_evict(
+        &mut self,
+        evict: impl Fn(T, usize) + Send + Sync + 'static,
+    ) {
+        self.evict = Some(Box::new(evict));
+    }
+
+    // Close admission before waiting for all queued requests and active reviews.
+    pub async fn drain(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let mut left = self.total;
+        while left > 0 {
+            let n = left.min(u32::MAX as usize);
+            self.capacity.acquire_many(n as u32).await.unwrap().forget();
+            left -= n;
+        }
+    }
+
+    // Keep this session charged to the pool until the shutdown export finishes.
+    pub fn take_newest(&self) -> Option<(T, IdleCharge<T>)> {
+        let (slot, bytes) = self.slots.lock().unwrap().idle.pop()?;
+        Some((
+            slot,
+            IdleCharge {
+                slots: self.slots.clone(),
+                bytes,
+            },
+        ))
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -92,6 +144,9 @@ impl<T: Send + 'static> Pool<T> {
 
     pub fn admit(self: &Arc<Self>) -> Option<Reservation<T>> {
         let capacity = self.capacity.clone().try_acquire_owned().ok()?;
+        if self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
         // Join the FIFO before spawning the response task. An exhausted task
         // budget would let the first poll yield before Tokio queues this request.
         let mut wait = Box::pin(self.active.clone().acquire_owned());
@@ -150,10 +205,23 @@ impl<T> Admission<T> {
         };
         let value = idle.unwrap_or_else(|| (self.pool.create)());
         Lease {
-            admission: self,
+            admission: Arc::new(self),
             value: Some(value),
             retain: true,
         }
+    }
+}
+
+impl<T> Lease<T> {
+    pub fn hold(&self) -> Arc<Admission<T>> {
+        self.admission.clone()
+    }
+
+    pub fn replace(
+        &mut self,
+        value: T,
+    ) {
+        self.value = Some(value);
     }
 }
 
@@ -182,16 +250,26 @@ impl<T> Drop for Lease<T> {
         let mut slots = pool.slots.lock().unwrap();
         let Some(weight) = weight.filter(|&n| n <= slots.budget) else {
             slots.evictions += 1;
+            drop(slots);
+            if let (Some(size), Some(save)) = (weight, &pool.evict) {
+                save(value, size);
+            }
             return;
         };
         while slots.used > slots.budget - weight {
             let (oldest, size) = slots.idle.remove(0);
             slots.used -= size;
             slots.evictions += 1;
-            evicted.push(oldest);
+            evicted.push((oldest, size));
         }
         slots.used += weight;
         slots.idle.push((value, weight));
+        drop(slots);
+        if let Some(save) = &pool.evict {
+            for (victim, size) in evicted {
+                save(victim, size);
+            }
+        }
     }
 }
 

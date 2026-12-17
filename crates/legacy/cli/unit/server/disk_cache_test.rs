@@ -651,3 +651,481 @@ fn disk_cache_rejects_replacement_between_load_and_fingerprint() {
         assert!(after.fingerprint(root, b"layout").is_err());
     }
 }
+
+// Use Nagare's real Qwen4 encoding with a small deterministic token backend.
+// Pause the backend during transfers to test cancellation and writer overload.
+mod lifecycle {
+    use std::{
+        any::Any,
+        io::{self, Read, Write},
+        pin::Pin,
+        sync::{Arc, Mutex as StdMutex},
+    };
+
+    use futures_util::FutureExt;
+    use hanashi::chat::{EncodingConfig, hanashi::config::HanashiConfig};
+    use shoji::{
+        traits::backend::{
+            Backend, Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, State, chat_token,
+            chat_token::{Instance as TokenInstance, StreamConfig, StreamInput, StreamOutput, TokenStreamMetrics},
+        },
+        types::{
+            basic::{ReasoningEffort, SamplingParameters, Token},
+            model::{Model, ModelAccessibility, ModelSource, ModelSpecialization},
+            session::chat::{ChatConfig, ChatMessage, ChatReplyFinishReason},
+        },
+    };
+    use tokenizers::{AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_level::ByteLevel};
+    use tokio::time::{Instant, timeout};
+    use tokio_util::sync::CancellationToken;
+    use uzu::session::chat::ChatInstance;
+
+    use super::*;
+    use crate::server::{
+        dashboard::{Api, CacheStatus},
+        disk_cache::{identity::Routing, worker::DiskCache},
+        pool::Pool,
+        state::ChatSlot,
+    };
+
+    struct Accepted(Vec<u64>, Arc<Gates>);
+
+    #[derive(Default)]
+    struct Gates {
+        read: Gate,
+        write: Gate,
+    }
+
+    #[derive(Default)]
+    struct Gate(StdMutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>);
+
+    impl Gate {
+        fn pause(&self) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (arrived, wait) = tokio::sync::oneshot::channel();
+            let (resume, go) = std::sync::mpsc::channel();
+            *self.0.lock().unwrap() = Some((arrived, go));
+            (wait, resume)
+        }
+
+        fn check(&self) {
+            if let Some((arrived, go)) = self.0.lock().unwrap().take() {
+                arrived.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(4)).unwrap();
+            }
+        }
+    }
+
+    impl State for Accepted {
+        fn snapshot_tokens_match(
+            &self,
+            tokens: &[Token],
+        ) -> bool {
+            self.0.iter().copied().eq(tokens.iter().map(|token| u64::from(token.id)))
+        }
+
+        fn snapshot_len(&self) -> io::Result<u64> {
+            Ok(serde_json::to_vec(&self.0)?.len() as u64)
+        }
+
+        fn write_snapshot(
+            &mut self,
+            out: &mut dyn Write,
+        ) -> io::Result<()> {
+            self.1.write.check();
+            serde_json::to_writer(out, &self.0)?;
+            Ok(())
+        }
+
+        fn read_snapshot(
+            &mut self,
+            input: &mut dyn Read,
+        ) -> io::Result<()> {
+            self.1.read.check();
+            self.0 = serde_json::from_reader(input)?;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct ModelStub {
+        tokenizer: Arc<Tokenizer>,
+        gates: Arc<Gates>,
+    }
+
+    impl BackendInstance for ModelStub {
+        type StreamConfig = StreamConfig;
+        type StreamInput = StreamInput;
+        type StreamOutput = StreamOutput;
+        type StreamMetrics = Option<TokenStreamMetrics>;
+
+        fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(Accepted(Vec::new(), self.gates.clone())) as Box<dyn State>) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            input: &'a StreamInput,
+            state: &'a mut dyn State,
+            config: StreamConfig,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn InstanceStream<Item = Result<StreamOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
+        {
+            let state = (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap();
+            state.0.extend_from_slice(&input.tokens);
+            let tokens = self.tokenizer.encode("Yes.<|im_end|>", false).unwrap();
+            let ids = tokens.get_ids().to_vec();
+            let output = ids.into_iter().take(config.reply.token_limit.unwrap_or(u32::MAX) as usize).map(move |id| {
+                state.0.push(u64::from(id));
+                Ok(StreamOutput::Token(u64::from(id)))
+            });
+            Box::pin(NoMetricsStream::new(futures_util::stream::iter(output)))
+        }
+
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    impl TokenInstance for ModelStub {
+        fn with_config(
+            &self,
+            _: ChatConfig,
+        ) -> Box<dyn TokenInstance> {
+            Box::new(self.clone())
+        }
+        fn with_image_pad_token_id(
+            &self,
+            _: u64,
+        ) -> Result<Box<dyn TokenInstance>, Error> {
+            Ok(Box::new(self.clone()))
+        }
+        fn tokenizer(&self) -> Arc<Tokenizer> {
+            self.tokenizer.clone()
+        }
+        fn max_context_length(&self) -> Option<usize> {
+            Some(8192)
+        }
+        fn stop_token_ids(&self) -> Option<Box<[u64]>> {
+            Some([u64::from(self.tokenizer.token_to_id("<|im_end|>").unwrap())].into())
+        }
+        fn sampling_defaults(&self) -> SamplingParameters {
+            SamplingParameters::default()
+        }
+    }
+
+    impl Backend for ModelStub {
+        fn identifier(&self) -> String {
+            "token".into()
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn as_chat_via_token_capable(&self) -> Option<&dyn chat_token::Backend> {
+            Some(self)
+        }
+    }
+
+    impl chat_token::Backend for ModelStub {
+        fn instance(
+            &self,
+            _: String,
+            _: ChatConfig,
+        ) -> Pin<Box<dyn Future<Output = Result<Box<dyn TokenInstance>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn TokenInstance>) })
+        }
+    }
+
+    async fn instance(gates: Arc<Gates>) -> ChatInstance {
+        let config = HanashiConfig::Qwen4.resolve().unwrap();
+        let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
+        alphabet.sort_unstable();
+        let vocabulary: [(String, u32); 256] = std::array::from_fn(|index| (alphabet[index].to_string(), index as u32));
+        let mut tokenizer = Tokenizer::new(BPE::builder().vocab_and_merges(vocabulary, Vec::new()).build().unwrap());
+        tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+        tokenizer.with_decoder(Some(ByteLevel::new(false, false, false)));
+        tokenizer.add_tokens(
+            &["system", "user", "assistant", "tool", "inspect"].map(|value| AddedToken::from(value, false)),
+        );
+        let mut markers = config.parsing.framing_config().tokens;
+        markers.sort();
+        markers.extend(config.tokens.image_pad_token);
+        tokenizer
+            .add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
+        let backend = Arc::new(ModelStub {
+            tokenizer: Arc::new(tokenizer),
+            gates,
+        });
+        let encoding = serde_json::to_value(EncodingConfig::Hanashi {
+            config: HanashiConfig::Qwen4,
+        })
+        .unwrap();
+        let model = Model::external(
+            "test".into(),
+            "test".into(),
+            "Test".into(),
+            "test".into(),
+            "Test".into(),
+            "1".into(),
+            vec![ModelSpecialization::Chat {
+                supports_vision: false,
+            }],
+            ModelAccessibility::OnDevice {
+                source: ModelSource::Filesystem {
+                    path: String::new(),
+                },
+            },
+            Some(encoding.into()),
+        );
+        ChatInstance::new(backend, Default::default(), model, None).await.unwrap()
+    }
+
+    struct Server {
+        pool: Arc<Pool<ChatSlot>>,
+        routing: Routing,
+        disk: DiskCache,
+        gates: Arc<Gates>,
+    }
+
+    fn prompt(text: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+            ChatMessage::user().with_text(text.into()),
+        ]
+    }
+
+    impl Server {
+        async fn open(
+            root: &Path,
+            budget: usize,
+        ) -> Self {
+            Self::limited(root, budget, LIMIT).await
+        }
+
+        async fn limited(
+            root: &Path,
+            budget: usize,
+            limit: u64,
+        ) -> Self {
+            let gates = Arc::new(Gates::default());
+            let model = instance(gates.clone()).await;
+            let store = Arc::new(DiskStore::open_for_test(root, limit, KEY).unwrap());
+            let routing = Routing::for_test(store.clone(), [3; 32], [4; 32]);
+            let disk = DiskCache::new(store, budget);
+            let worker = disk.clone();
+            let mut pool = Pool::with_cache(
+                2,
+                1,
+                budget,
+                |slot: &ChatSlot| Some(usize::from(slot.eligible())),
+                move || ChatSlot::new(model.clone(), false).with_disk(worker.clone()),
+            )
+            .unwrap();
+            disk.attach(&mut pool);
+            Self {
+                pool,
+                routing,
+                disk,
+                gates,
+            }
+        }
+
+        async fn lease(
+            &self,
+            messages: &[ChatMessage],
+        ) -> (crate::server::pool::Lease<ChatSlot>, CacheStatus) {
+            self.pool.admit().unwrap().await.route(messages, None, true, Api::OpenAI, Some(&self.routing))
+        }
+
+        async fn turn(
+            &self,
+            messages: Vec<ChatMessage>,
+        ) -> (&'static str, Vec<ChatMessage>) {
+            let (mut slot, status) = self.lease(&messages).await;
+            let restored = slot.restore(&messages, None).await.unwrap_or(false);
+            let (chat, input) = slot.prepare_chat(messages, None, true).await.unwrap();
+            let reply = chat.reply(input, Default::default()).await.unwrap();
+            assert_eq!(reply[0].finish_reason, Some(ChatReplyFinishReason::Stop));
+            slot.complete(reply[0].finish_reason.as_ref(), Some(vec![]));
+            assert!(slot.saved_history().is_some());
+            chat.snapshot_len().unwrap();
+            let mut updated = chat.messages().await;
+            updated.push(ChatMessage::user().with_text("More".into()));
+            let cached = reply[0].stats.tokens_count_input_cached.unwrap_or(0) > 0;
+            let source = if !cached {
+                "fresh"
+            } else if restored {
+                "disk"
+            } else {
+                assert!(status == CacheStatus::Matched);
+                "ram"
+            };
+            (source, updated)
+        }
+
+        async fn shutdown(&self) {
+            self.pool.drain().await;
+            self.disk.flush(&self.pool, Instant::now() + Duration::from_secs(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_cache_eviction_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 2).await;
+        let active = [server.pool.admit().unwrap().await, server.pool.admit().unwrap().await];
+        let mut wait = server.pool.admit().unwrap();
+        let peak_active = active.len();
+        let queued = usize::from(wait.as_mut().now_or_never().is_none());
+        assert!(server.pool.admit().is_none());
+        assert_eq!((peak_active, queued), (2, 1));
+        drop(active);
+        drop(wait.await);
+        let (first, more) = server.turn(prompt("A")).await;
+        server.turn(prompt("B")).await;
+        server.turn(prompt("C")).await;
+        assert_eq!(server.pool.cache_stats().evictions, 1);
+        server.shutdown().await;
+        assert_eq!(server.routing.store.stats().entries, 3);
+        drop(server);
+        let server = Server::open(&root, 2).await;
+        let (second, again) = server.turn(more).await;
+        let (third, _) = server.turn(again).await;
+        let sources = [first, second, third];
+        assert_eq!(sources, ["fresh", "disk", "ram"]);
+        assert_eq!(server.disk.stats().hits, 1);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_cancel_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 2).await;
+        let (_, more) = server.turn(prompt("A")).await;
+        server.shutdown().await;
+        drop(server);
+        let server = Server::open(&root, 2).await;
+        let (wait, resume) = server.gates.read.pause();
+        let (mut slot, _) = server.lease(&more).await;
+        let mut restore = Box::pin(slot.restore(&more, None));
+        tokio::select! {
+            _ = &mut restore=>panic!("read did not wait"),
+            result = timeout(Duration::from_secs(3), wait) => result.unwrap().unwrap(),
+        }
+        let (mut second, _) = server.lease(&more).await;
+        assert!(!second.restore(&more, None).await.unwrap());
+        drop(restore);
+        let no_partial_session = slot.snapshot_session().is_none();
+        drop(slot);
+        let mut queued = server.pool.admit().unwrap();
+        assert!(queued.as_mut().now_or_never().is_none());
+        resume.send(()).unwrap();
+        drop(timeout(Duration::from_secs(3), queued).await.unwrap());
+        drop(second);
+        let all_permits_returned = {
+            let first = server.pool.admit().unwrap().now_or_never();
+            let second = server.pool.admit().unwrap().now_or_never();
+            first.is_some() && second.is_some() && server.pool.cache_stats().idle == 0
+        };
+        assert_eq!(server.turn(more.clone()).await.0, "disk");
+        server.turn(prompt("A")).await;
+        server.shutdown().await;
+        let unchanged_save_skipped = server.disk.stats().unchanged == 1 && server.routing.store.stats().entries == 2;
+        assert!(all_permits_returned && no_partial_session && unchanged_save_skipped);
+        let id = server.routing.store.headers().into_iter().find(|(_, h)| h.message_count == 3).unwrap().0;
+        drop(server);
+        let server = Server::open(&root, 2).await;
+        let file = path(&root, id);
+        let mut bytes = fs::read(&file).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(file, bytes).unwrap();
+        assert_eq!(server.turn(more).await.0, "fresh");
+        assert_eq!(server.disk.stats().failures, 1);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_shutdown_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 1).await;
+        let (wait, resume) = server.gates.write.pause();
+        server.turn(prompt("A")).await;
+        server.turn(prompt("B")).await;
+        timeout(Duration::from_secs(3), wait).await.unwrap().unwrap();
+        assert_eq!(server.disk.stats().outgoing_bytes, 1);
+        server.turn(prompt("C")).await;
+        assert_eq!(server.disk.stats().skipped, 1);
+        let start = Instant::now();
+        server.pool.drain().await;
+        assert!(server.pool.reserve().is_none());
+        server.disk.flush(&server.pool, start + Duration::from_millis(50)).await;
+        let flush_elapsed = start.elapsed();
+        assert!(flush_elapsed <= Duration::from_secs(30));
+        assert!(flush_elapsed < Duration::from_secs(1));
+        resume.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while server.disk.stats().outgoing_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.routing.store.stats().entries, 0);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_flush_protects_most_recent_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 2).await;
+        let (_, more) = server.turn(prompt("B")).await;
+        server.shutdown().await;
+        let size = server.routing.store.stats().bytes;
+        let id = server.routing.store.headers()[0].0;
+        drop(server);
+
+        // The newer session already exists. A save of the older one must not evict it.
+        let server = Server::limited(&root, 2, size).await;
+        server.turn(prompt("A")).await;
+        server.turn(prompt("B")).await;
+        server.shutdown().await;
+        assert_eq!(server.routing.store.headers()[0].0, id);
+        assert_eq!(server.disk.stats().unchanged, 1);
+        assert_eq!(server.disk.stats().skipped, 1);
+        drop(server);
+        let server = Server::limited(&root, 2, size).await;
+        assert_eq!(server.turn(more).await.0, "disk");
+    }
+
+    #[tokio::test]
+    async fn disk_cache_flush_keeps_idle_charge_and_waits_for_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::open(&tmp.path().join("cache"), 1).await;
+        let (started, resume) = server.gates.write.pause();
+        server.turn(prompt("A")).await;
+        server.turn(prompt("B")).await;
+        timeout(Duration::from_secs(3), started).await.unwrap().unwrap();
+        // Stop while an eviction is active. Flush must wait before exporting the idle turn.
+        let mut shutdown = Box::pin(server.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        resume.send(()).unwrap();
+        shutdown.await;
+        assert_eq!(server.pool.cache_stats().bytes, 0);
+        assert_eq!(server.disk.stats().written, 2);
+        assert_eq!(server.disk.stats().bytes_written, server.routing.store.stats().bytes);
+
+        let server = Server::open(&tmp.path().join("other"), 1).await;
+        let (started, resume) = server.gates.write.pause();
+        server.turn(prompt("A")).await;
+        let mut shutdown = Box::pin(server.shutdown());
+        tokio::select! {
+            _=&mut shutdown=>panic!("flush did not wait for export"),
+            result=timeout(Duration::from_secs(3),started)=>result.unwrap().unwrap(),
+        }
+        assert_eq!(server.pool.cache_stats().bytes, 1);
+        assert_eq!(server.disk.stats().outgoing_bytes, 0);
+        resume.send(()).unwrap();
+        shutdown.await;
+        assert_eq!(server.pool.cache_stats().bytes, 0);
+    }
+}

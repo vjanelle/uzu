@@ -6,11 +6,15 @@ pub(super) mod identity;
 mod record;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod store;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod worker;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use record::Header;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) use store::{DiskStore, PinnedRecord, Stats};
+pub(super) use store::DiskStore;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+use store::{PinnedRecord, Stats};
 
 #[cfg(test)]
 #[path = "../../../unit/server/disk_cache_test.rs"]

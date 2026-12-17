@@ -9,6 +9,9 @@ use uzu::{
     },
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::disk_cache::worker::DiskCache;
+
 use super::{
     chat_completions::{extends_history, prepare_input},
     dashboard::{Api, CacheStatus},
@@ -26,10 +29,13 @@ struct Route {
     // None from preparation until a successful response completes.
     ready: Option<HistoryKey>,
     disk_candidate: Option<[u8; 32]>,
+    restored_prefix: Option<usize>,
 }
 
 // ChatInstance shares the weights. Each slot creates its own contexts on first use.
 pub(super) struct ChatSlot {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    disk: Option<DiskCache>,
     instance: ChatInstance,
     measure_energy: bool,
     chat: OnceCell<ChatSession>,
@@ -44,6 +50,8 @@ impl ChatSlot {
         measure_energy: bool,
     ) -> Self {
         Self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            disk: None,
             instance,
             measure_energy,
             chat: OnceCell::new(),
@@ -51,6 +59,37 @@ impl ChatSlot {
             route: StdMutex::default(),
             review: Arc::default(),
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn with_disk(
+        mut self,
+        disk: DiskCache,
+    ) -> Self {
+        self.disk = Some(disk);
+        self
+    }
+
+    pub fn eligible(&self) -> bool {
+        self.route.lock().unwrap().as_ref().is_some_and(|route| route.ready.is_some())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn private_copy(
+        &self,
+        session_id: Option<&str>,
+    ) -> Self {
+        let mut fresh = Self::new(self.instance.clone(), self.measure_energy);
+        fresh.disk = self.disk.clone();
+        let (namespace, id) = self.disk_candidate().unwrap();
+        *fresh.route.lock().unwrap() = Some(Route {
+            namespace,
+            history: History::new(session_id),
+            ready: None,
+            disk_candidate: Some(id),
+            restored_prefix: None,
+        });
+        fresh
     }
 
     pub fn prepare_for_cache(&self) -> Option<usize> {
@@ -110,6 +149,7 @@ impl ChatSlot {
         // An admitted request owns this fresh slot until generation and review finish.
         assert!(self.chat.set(session).is_ok());
         route.history = history;
+        route.restored_prefix = Some(key.message_count as usize);
         Ok(suffix)
     }
 
@@ -169,6 +209,9 @@ impl ChatSlot {
             let result = {
                 let mut guard = self.route.lock().unwrap();
                 let route = guard.as_mut().unwrap();
+                if let Some(count) = route.restored_prefix.take() {
+                    return Ok((session, messages.into_iter().skip(count).collect()));
+                }
                 let key = route.ready.take();
                 session.validate_continuation(messages, |incoming, saved| {
                     key.is_some() && route.history.matches_history(incoming, session_id, saved)
@@ -195,6 +238,26 @@ impl ChatSlot {
             *self.session_id.lock().unwrap() = session_id.map(str::to_owned);
         }
         Ok((session, input))
+    }
+}
+
+impl Lease<ChatSlot> {
+    pub async fn restore(
+        &mut self,
+        messages: &[ChatMessage],
+        session_id: Option<&str>,
+    ) -> std::io::Result<bool> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(disk) = self.disk.clone() {
+            if self.eligible() || !self.capturing() {
+                return Ok(false);
+            }
+            if let Some(restored) = disk.read(self, messages, session_id).await? {
+                self.replace(restored);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -246,6 +309,7 @@ impl Admission<ChatSlot> {
                 history: History::new(session_id),
                 ready: None,
                 disk_candidate: candidates.longest(),
+                restored_prefix: None,
             });
         }
         (slot, status)

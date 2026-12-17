@@ -1393,6 +1393,7 @@ dependencies = [
  "shoji",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers",
  "tokio",
  "tokio-stream",
  "tokio-util",
