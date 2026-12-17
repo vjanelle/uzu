@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -216,6 +216,13 @@ pub struct IndexerCache<B: Backend> {
 }
 
 impl<B: Backend> IndexerCache<B> {
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.unpooled_keys.allocated_bytes()
+            + self.block_codes.allocated_bytes()
+            + self.block_scales.allocated_bytes()
+            + self.unpooled_rope_coordinates.as_ref().map_or(0, Buffer::allocated_bytes)
+    }
+
     pub fn new(
         config: &SparseAttentionIndexerConfig,
         rope_kind: RoPEKind,

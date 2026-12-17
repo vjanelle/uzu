@@ -99,6 +99,17 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.prologue
+            .iter()
+            .chain(self.epilogue.iter())
+            .flatten()
+            .map(|state| match state {
+                StreamOpState::NGramInjection(state) => state.cache_bytes(),
+            })
+            .sum()
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
@@ -531,18 +542,8 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
-        })?;
-
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            let SublayerInput::Single(hidden) = hidden else {
-                // Rejected in `TransformerLayer::new`.
-                unreachable!()
-            };
-
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
-        })?;
+        stream = self.encode_mixer(stream, batch_dim, state, command_buffer)?;
+        stream = self.encode_mlp(stream, row_count, command_buffer)?;
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
@@ -550,5 +551,38 @@ impl<B: Backend> TransformerLayer<B> {
         }
 
         Ok(stream)
+    }
+
+    pub(super) fn supports_decode_batch(&self) -> bool {
+        // Keep sequence-dependent stream operations on the ordinary path.
+        self.prologue.is_empty() && self.epilogue.is_empty() && self.mlp_sublayer.conv.is_none()
+    }
+
+    pub(super) fn encode_mixer(
+        &self,
+        stream: ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        state: Option<MaybeMut<dyn MixerState<B>>>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+        self.mixer_sublayer.encode(stream, batch_dim.size(), command_buffer, |hidden, command_buffer| {
+            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
+        })
+    }
+
+    pub(super) fn encode_mlp(
+        &self,
+        stream: ResidualStream<B>,
+        row_count: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+        self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+            let SublayerInput::Single(hidden) = hidden else {
+                // Rejected in `TransformerLayer::new`.
+                unreachable!()
+            };
+
+            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+        })
     }
 }

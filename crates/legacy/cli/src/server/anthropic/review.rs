@@ -547,7 +547,16 @@ impl Review {
                 Some("not_flagged") => "not_flagged",
                 _ => "unavailable",
             };
-            let review = turn.review(outcome, reason, score, guard, risk, bash, started.elapsed());
+            let review = turn.review(
+                call["name"].as_str().unwrap_or_default(),
+                outcome,
+                reason,
+                score,
+                guard,
+                risk,
+                bash,
+                started.elapsed(),
+            );
             if reviewer.refusals.is_some() && outcome != "not_flagged" {
                 refusals.push(Refusal {
                     review,

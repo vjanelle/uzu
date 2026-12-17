@@ -55,6 +55,21 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn cache_bytes(&self) -> Option<usize> {
+        let encoding = self.encoding.state();
+        let tokens = &encoding.tokens;
+        // Both the encoding and the session history hold a copy of input images.
+        let image_bytes: usize = encoding.messages.iter().flat_map(get_msg_images).map(<[u8]>::len).sum();
+        Some(
+            self.state.cache_bytes()?
+                + 2 * image_bytes
+                + tokens.capacity() * size_of::<Token>()
+                + tokens.iter().map(|token| token.value.len()).sum::<usize>()
+                + self.input.tokens.capacity() * size_of::<u64>()
+                + self.input.images.iter().map(|image| image.bytes.capacity()).sum::<usize>(),
+        )
+    }
+
     pub async fn create_instance(
         backend: &dyn Backend,
         config: ChatConfig,

@@ -27,6 +27,9 @@ pub mod short_conv;
 
 // TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
+    /// Persistent buffers retained between model turns.
+    fn cache_bytes(&self) -> usize;
+
     fn prepare(
         &mut self,
         context_length: u32,

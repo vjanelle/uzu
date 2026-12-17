@@ -57,6 +57,10 @@ impl MetalSparseBuffer {
 }
 
 impl Buffer<Metal> for MetalSparseBuffer {
+    fn allocated_bytes(&self) -> usize {
+        self.length.next_multiple_of(self.context.heaps.page_size().in_bytes())
+    }
+
     fn size(&self) -> usize {
         self.capacity
     }

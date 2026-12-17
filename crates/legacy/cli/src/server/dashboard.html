@@ -23,7 +23,6 @@ header .wrap,.head,.row{justify-content:space-between}
 header .wrap{height:68px}
 .brand{gap:12px;font-weight:550;color:#565967}
 .logo{color:var(--ink);font-size:26px;font-weight:750;letter-spacing:-1.5px;margin-left:-6px;line-height:1;padding-bottom:5px}
-.slash{font-size:19px;color:#c5c8d2;font-weight:350;margin:0 3px}
 .controls{gap:16px}
 .muted,.labels,footer,.key{color:var(--muted);font-size:12px}
 .state,.badge{gap:7px;font-size:12px;font-weight:550;color:var(--green);background:#e7f7f0;border-radius:20px;padding:4px 10px;width:max-content}
@@ -36,7 +35,7 @@ header .wrap{height:68px}
 .title{padding:31px 0 24px;gap:24px;flex-wrap:wrap}
 h1{font-size:clamp(22px,2.3vw,29px);letter-spacing:-.8px;line-height:1.25;font-weight:630;overflow-wrap:anywhere}
 .labels{gap:7px;margin-top:7px}
-.counter{gap:29px}
+.counter{gap:29px;flex-wrap:wrap}
 .counter>div{display:grid;gap:2px}
 .counter span{color:var(--muted);font-size:12px}
 .counter b{font-size:22px;font-weight:580;letter-spacing:-.5px}
@@ -51,7 +50,8 @@ h1{font-size:clamp(22px,2.3vw,29px);letter-spacing:-.8px;line-height:1.25;font-w
 .figure{display:flex;align-items:baseline;gap:6px;margin-top:8px}
 .value{font-size:30px;letter-spacing:-1.1px;font-weight:600;line-height:1.3}
 .unit{font-size:12px;color:var(--muted)}
-.spark{height:32px;width:32%;position:absolute;bottom:22px;right:18px}
+.spark{height:32px;width:34%;min-width:0;align-self:center;margin-left:auto}
+.metric .source{display:block;margin-top:4px}
 .metric{container-type:inline-size}
 @container (max-width:215px){.spark{display:none}}
 .grid{grid-template-columns:minmax(0,2.1fr) minmax(315px,1fr);margin-top:16px;align-items:start}
@@ -100,28 +100,68 @@ dialog button{background:var(--accent);color:white;border-radius:7px;padding:9px
 #failure{color:#bc4229}
 @media(max-width:1080px){.spark{display:none}.wrap{padding:0 24px}.grid{grid-template-columns:minmax(0,1.8fr) minmax(310px,1fr)}.counter{gap:19px}.metric{padding:15px}th,td{padding:10px 8px}}
 @media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.spark{display:block}.title{gap:16px}.counter{width:100%;justify-content:space-between}.counter>div{display:flex;align-items:baseline;gap:6px}.counter b{font-size:18px}.controls{gap:10px}#uptime{display:none}.plot{height:200px}}
-@media(max-width:540px){.wrap{padding:0 14px}.cards,.grid{gap:10px}.grid{margin-top:10px}.title{padding:22px 0 16px}.brand{gap:7px;font-size:12px}.brand svg{width:26px}.logo{font-size:22px;margin-left:-3px}.slash{margin:0}.control{min-width:34px;padding:8px}.control span,.spark{display:none}.counter{gap:6px}.counter>div{display:grid;gap:0}.metric{padding:13px}.metric .key{font-size:12px}.value{font-size:24px}.head{padding:15px}.plot{margin:0 12px 12px}.head select{font-size:12px;padding:6px}.head .muted{font-size:11px}.review td,.review th{padding-left:5px;padding-right:5px}}
+@media(max-width:540px){.wrap{padding:0 14px}.cards,.grid{gap:10px}.grid{margin-top:10px}.title{padding:22px 0 16px}.brand{gap:7px;font-size:12px}.brand svg{width:26px}.logo{font-size:22px;margin-left:-3px}.control{min-width:34px;padding:8px}.control span,.spark{display:none}.counter{gap:6px}.counter>div{display:grid;gap:0}.metric{padding:13px}.metric .key{font-size:12px}.value{font-size:24px}.head{padding:15px}.plot{margin:0 12px 12px}.head select{font-size:12px;padding:6px}.head .muted{font-size:11px}.review td,.review th{padding-left:5px;padding-right:5px}}
+nav{display:flex;align-self:stretch;gap:22px;margin:0 auto 0 24px}
+nav a{display:flex;align-items:center;text-decoration:none;color:var(--muted);font-weight:550;border-bottom:3px solid transparent;padding-top:3px}
+nav a:hover,nav a[aria-current]{color:var(--accent)}
+nav a[aria-current]{border-color:currentColor}
+#approvals .title{align-items:flex-start}
+#approvals .labels{display:block;overflow-wrap:anywhere}
+#approvalTotal{display:inline-block;color:var(--accent);background:#ede9ff;border-radius:16px;padding:3px 10px;font-size:15px;vertical-align:middle;letter-spacing:0}
+#approvalTotal:empty{display:none}
+#missed{color:#b13d25;margin-bottom:16px}
+#approvals .head{flex-wrap:wrap}
+#pager{gap:7px}
+#pager .control{min-width:auto;padding:6px 11px}
+.control:disabled{opacity:.5;cursor:default;background:var(--soft)}
+#approvals .table-wrap{max-height:65vh}
+#approvals :is(th,td){text-align:left;white-space:normal}
+#approvals :is(th,td):last-child{text-align:right;white-space:nowrap}
+#approvals td{padding-block:15px}
+#approvals td:first-child{color:var(--ink);font-size:13px;font-weight:600}
+#approvals td:nth-child(4){width:38%;line-height:1.6;white-space:pre-line}
+#approvals td .muted{display:block;font-weight:400;margin-top:3px}
+#approvals .badge{font-size:12px}
+@media(max-width:700px){
+  .counter .throughput{flex-basis:100%;display:flex;align-items:baseline;gap:8px}
+  header .wrap{height:auto;flex-wrap:wrap;padding-top:12px}
+  nav{order:1;width:100%;margin:6px 0 0;gap:20px;font-size:13px}
+  nav a{padding:10px 0}
+  #approvals table,#approvals tbody{display:block}
+  #approvals thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #approvals tr{display:grid;grid-template-columns:1fr auto;gap:8px;padding:15px;border-top:1px solid var(--line)}
+  #approvals td{border:0;padding:0}
+  #approvals td:nth-child(2){text-align:right}
+  #approvals td:nth-child(4){grid-column:1/-1;width:auto;grid-row:3;color:var(--muted);font-size:12px}
+  #approvals td:last-child{align-self:center}
+  #approvals td:last-child:before{content:"Review · ";color:var(--muted)}
+}
 </style>
 </head>
 <body>
 <header><div class="wrap">
-  <div class="brand"><svg aria-hidden="true" width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="#694bde" stroke-width="3.5" stroke-linecap="round"><path d="M4 8v7a12 12 0 0 0 24 0V5"/><path d="M10 5v10a6 6 0 0 0 12 0V8M16 5v10"/></svg><span class="logo">uzu</span><span class="slash">/</span>Server metrics</div>
+  <div class="brand"><svg aria-hidden="true" width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="#694bde" stroke-width="3.5" stroke-linecap="round"><path d="M4 8v7a12 12 0 0 0 24 0V5"/><path d="M10 5v10a6 6 0 0 0 12 0V8M16 5v10"/></svg><span class="logo">uzu</span></div>
+  <nav aria-label="Dashboard"><a id="metricsLink" href="#metrics">Server metrics</a><a id="approvalsLink" href="#auto-approvals">Auto-approvals</a></nav>
   <div class="controls"><span class="muted" id="uptime"></span><span id="state" class="state wait" role="status">Connecting</span>
     <button class="control" id="pause" aria-label="Pause updates"><svg width="13" height="14" viewBox="0 0 14 14" aria-hidden="true"><path id="icon" fill="currentColor" d="M2 1h3v12H2zM9 1h3v12H9z"/></svg><span>Pause</span></button>
   </div>
 </div></header>
 <main class="wrap">
+  <div id="overview">
   <div class="row title">
     <div><h1 id="model">Inference server</h1><div class="labels" id="activity">Waiting for server metrics</div></div>
     <div class="counter">
+      <div class="throughput" title="Output tokens per second across all chat requests">
+        <span id="outputWindow">Server output</span><div><b id="outputRate">—</b> <span>tok/s</span></div>
+      </div>
       <div><span>Active</span><b id="active">—</b></div><div><span>Queued</span><b id="queued">—</b></div>
       <div><span>Completed</span><b id="completed">—</b></div><div><span>Interrupted</span><b id="interrupted">—</b></div>
     </div>
   </div>
-  <section class="cards" id="cards" aria-label="Latest request. Select a metric to chart it."></section>
+  <section class="cards" id="cards" aria-label="Chat metrics. Select a metric to chart it."></section>
   <div class="grid">
     <section class="panel">
-      <div class="head"><div><h2 id="chartTitle">Decode speed</h2><p class="muted" id="chartLabel">Completed requests</p></div>
+      <div class="head"><div><h2 id="chartTitle">Decode per chat</h2><p class="muted" id="chartLabel">Completed requests</p></div>
         <select id="range" aria-label="Request history length"><option value="20">Last 20 requests</option><option value="60">Last 60 requests</option><option value="120">Last 120 requests</option></select>
       </div>
       <div class="plot" id="plot" tabindex="0" aria-label="Request history. Use the arrow keys to inspect samples.">
@@ -133,8 +173,8 @@ dialog button{background:var(--accent);color:white;border-radius:7px;padding:9px
   </div>
   <div class="grid tables">
     <section class="panel">
-      <div class="head"><h2>Recent requests</h2><span class="muted" id="requestCount"></span></div>
-      <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
+      <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p></div><span class="muted" id="requestCount"></span></div>
+      <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Cache status</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
       <p class="empty" id="noRequests">Chat requests will appear here.</p>
     </section>
     <section class="panel"><div class="head"><div><h2>Permission checks</h2><p class="muted" id="reviewer"></p></div>
@@ -143,7 +183,32 @@ dialog button{background:var(--accent);color:white;border-radius:7px;padding:9px
       <p id="noReviews" class="empty">Waiting for permission checks</p>
     </section>
   </div>
-  <footer class="row"><span>In-memory history · Up to 120 requests and 120 checks</span><span id="updated"></span></footer>
+  </div>
+  <div id="approvals" hidden>
+    <div class="row title">
+      <div><h1>Auto-approvals <span id="approvalTotal"></span></h1>
+        <p class="labels" id="approvalReviewer">Waiting for permission data</p></div>
+    </div>
+    <p id="missed" role="alert" hidden></p>
+    <section class="panel" aria-labelledby="approvalHeading">
+      <div class="head">
+        <div><h2 id="approvalHeading">Approved tool calls</h2><p class="muted" id="approvalRange"></p></div>
+        <div class="controls" id="pager" hidden>
+          <button class="control" id="latest">Latest</button>
+          <button class="control" id="newer">Newer</button>
+          <button class="control" id="older">Older</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="approvalScroll">
+        <table aria-label="Approved tool calls">
+          <thead><tr><th>Tool</th><th>Approved at</th><th>Decision</th><th>Additional checks</th><th>Review time</th></tr></thead>
+          <tbody id="approvalRows"></tbody>
+        </table>
+        <p class="empty" id="noApprovals">Waiting for auto-approvals</p>
+      </div>
+    </section>
+  </div>
+  <footer class="row"><span id="retention">In-memory history · Up to 120 requests and 120 checks</span><span id="updated"></span></footer>
 </main>
 <dialog id="login" aria-labelledby="loginTitle"><form id="auth"><h2 id="loginTitle">Connect to the server</h2>
   <p>Enter the server API key. This tab keeps it in memory until you reload or close it.</p>
@@ -157,8 +222,8 @@ const number = (n, digits = 0, unit = "") => Number.isFinite(n)
   ? n.toLocaleString("en-US", {maximumFractionDigits:digits}) + unit : "—";
 const time = at => new Date(at).toLocaleTimeString("en-GB", {hour12:false});
 const metrics = [
-  {name:"Decode speed", color:"#694bde", unit:"tok/s", get:s => s.decode},
-  {name:"Prefill speed", color:"#008675", unit:"tok/s", get:s => s.prefill},
+  {name:"Decode per chat", color:"#694bde", unit:"tok/s", average:true, get:s => s.decode},
+  {name:"Prefill speed", color:"#008675", unit:"tok/s", average:true, get:s => s.prefill},
   {name:"Time to first token", color:"#c27317", unit:"ms", get:s => s.ttft == null ? null : s.ttft * 1000},
   {name:"Prefix cache hit rate", color:"#3577d6", unit:"%", get:s => s.input && s.cached != null ? 100*s.cached/s.input : null}
 ];
@@ -168,8 +233,9 @@ for (const metric of metrics) {
   button.className = "metric";
   button.style.setProperty("--color", metric.color);
   button.innerHTML = `<span class="key">${metric.name}</span>
-    <span class="figure"><span class="value">—</span><span class="unit">${metric.unit}</span></span>
-    <svg class="spark" aria-hidden="true" viewBox="0 0 90 32" preserveAspectRatio="none"></svg>`;
+    <span class="figure"><span class="value">—</span><span class="unit">${metric.unit}</span>
+      <svg class="spark" aria-hidden="true" viewBox="0 0 90 32" preserveAspectRatio="none"></svg></span>
+    <span class="source muted">Waiting for data</span>`;
   button.onclick = () => { selected = metric; cursor = null; chart(); };
   $("cards").append(button);
   metric.button = button;
@@ -203,6 +269,7 @@ function trace(samples, color, bottom, spark = false) {
 }
 
 function chart() {
+  if ($("overview").hidden) return;
   for (const m of metrics) m.button.setAttribute("aria-pressed", m === selected);
   const samples = data?.history.slice(-Number($("range").value)) ?? [];
   const {color,unit,name} = selected;
@@ -278,21 +345,42 @@ function row(table, id, columns) {
   for (const text of columns) tr.insertCell().textContent = text;
   return tr;
 }
-function render(d) {
-  const elapsed = Math.max(0, Math.floor((Date.now()-d.started)/1000));
-  $("uptime").textContent = "Uptime "+Math.floor(elapsed/3600)+"h "+Math.floor(elapsed/60)%60+"m";
-  $("updated").textContent = "Updated "+time(Date.now());
+// A chat can report prefill before decode. Select each metric independently.
+function cardReading(metric, active, history) {
+  const live = active.map(metric.get).filter(Number.isFinite);
+  const values = live.length ? live : history.map(metric.get).filter(Number.isFinite).slice(-20);
+  if (!values.length) return {value:null, source:"No measurements yet"};
+  if (!metric.average) {
+    return {value:values.at(-1), source:live.length ? "Latest active chat" : "Latest completed chat"};
+  }
+  const count = values.length;
+  const group = live.length ? `${count} active` : `last ${count} completed`;
+  return {
+    value:values.reduce((sum, value) => sum + value, 0) / count,
+    source:`Avg · ${group} ${count === 1 ? "chat" : "chats"}`
+  };
+}
+
+const cacheStatus = {
+  disabled:"Off", no_idle_match:"No idle match", history_changed:"History changed",
+  matched:"History matched", token_mismatch:"Token mismatch", hit:"Hit"
+};
+
+function renderMetrics(d) {
   if (data && JSON.stringify(d) === JSON.stringify(data)) return;
   data = d;
   $("model").textContent = d.model;
   $("activity").textContent = (d.active.length ? "Processing" : "Idle") + " · Prefix cache "+(d.prefix_cache ? "on" : "off");
+  $("outputWindow").textContent = "Server output · last "+number(d.output_window_seconds)+" s";
+  $("outputRate").textContent = number(d.output_tokens_per_second,1);
   $("active").textContent = d.active.length;
   for (const key of ["queued","completed","interrupted"]) $(key).textContent = number(d[key]);
   const latest = d.active.at(-1) ?? d.history.at(-1) ?? {};
   const recent = d.history.slice(-20);
   for (const m of metrics) {
-    const value = m.get(latest);
+    const {value, source} = cardReading(m, d.active, d.history);
     m.button.querySelector(".value").textContent = number(value,value>=1000 ? 0 : 1);
+    m.button.querySelector(".source").textContent = source;
     const values = recent.map(m.get).filter(Number.isFinite);
     const line = series(recent,m,2,88,4,28,Math.min(...values),Math.max(...values));
     m.button.querySelector(".spark").innerHTML = values.length>1 ? trace(line,m.color,28,true) : "";
@@ -312,13 +400,16 @@ function render(d) {
     item.lastChild.textContent = value;
     $("details").append(item);
   }
+  $("cacheUsage").textContent = d.cache
+    ? `${number(d.cache.idle)} idle · ${number(d.cache.bytes/2**20,1)} of ${number(d.cache.budget/2**20)} MiB · ${number(d.cache.evictions)} evictions`
+    : "";
   $("requests").replaceChildren();
   const requests = [...d.history,...d.active].reverse();
   $("noRequests").hidden = requests.length > 0;
   $("requestCount").textContent = number(requests.length)+" shown";
   for (const s of requests) {
     const active = d.active.includes(s);
-    const tr = row($("requests"),s.id,[time(s.at),s.api,number(s.input),number(s.cached),number(s.output),
+    const tr = row($("requests"),s.id,[time(s.at),s.api,number(s.input),number(s.cached),cacheStatus[s.cache] ?? "—",number(s.output),
       number(s.decode,1," tok/s"),active ? "Active" : number(s.seconds,2," s")]);
     if (active) tr.className = "running";
   }
@@ -330,40 +421,12 @@ function render(d) {
     const tr = row($("checks"),check.request,[time(check.at),"",number(check.score == null ? null : check.score*100,2,"%"),number(check.ms,1," ms")]);
     const badge = document.createElement("span");
     const flagged = check.outcome === "flagged", safe = check.outcome === "not_flagged";
-    const risk = check.command_risk;
     const review = check.reason === "yannelli_needs_review";
-    const guard = check.momonga;
     const uncertain = check.reason === "d3_uncertain";
     badge.className = "badge"+(safe ? "" : flagged && !review && !uncertain ? " error" : " wait");
     badge.textContent = safe ? "Not flagged" : review ? "Review" : uncertain ? "Uncertain" : flagged ? "Flagged" : "Unavailable";
     tr.cells[1].append(badge);
-    const notes = [];
-    if (check.reason === "project_removal_approved") notes.push("Single project file · Bash risk advisory");
-    if (check.reason === "gh_status_approved") notes.push("Masked GitHub status · Bash risk advisory");
-    if (check.reason === "chat_flagged") notes.push("Permission model declined");
-    if (check.outcome === "unavailable" && check.reason) notes.push(check.reason.replaceAll("_"," "));
-    if (uncertain) notes.push("Manual review required · Approval threshold 99%");
-    if (guard?.status === "scored") notes.push("Momonga · P(safe) "+number(guard.value*100,2,"%"));
-    if (guard?.status === "failed") notes.push("Momonga unavailable · "+guard.value);
-    if (guard?.status === "skipped") {
-      const reason = {
-        github_cli_required: "Direct GitHub fetch refused · Use the GitHub CLI (gh)",
-        too_long: "Momonga skipped · Over 1,024 tokens",
-        context: "Momonga skipped · Tool or policy requires full context",
-        input_too_long: "Check skipped · Input or syntax tree too large",
-        timeout: "Check skipped · Bash parser timed out",
-        refused: "Check skipped · Unsupported Bash command or syntax",
-        error: "Check skipped · Invalid Bash input or parser error",
-        invalid_request: "Check skipped · Missing or unsupported context"
-      };
-      notes.push(reason[guard.value] ?? "Momonga skipped · "+guard.value.replaceAll("_"," "));
-    }
-    if (check.bash) {
-      const count = check.bash.commands;
-      notes.push("Bash · "+count+(count === 1 ? " command" : " commands"), ...check.bash.effects);
-    }
-    if (risk) notes.push("Bash · Risk "+number(risk.risky*100,2,"%")+" · Needs review "+number(risk.needs_review*100,2,"%"));
-    if (check.risk_error) notes.push("Bash risk unavailable · "+check.risk_error.replaceAll("_"," "));
+    const notes = reviewNotes(check);
     if (notes.length) {
       tr.className = "has-detail";
       const detail = row($("checks"),check.request,[notes.join(" · ")]);
@@ -373,20 +436,93 @@ function render(d) {
   }
 }
 
+function reviewNotes(check) {
+  const risk = check.command_risk, guard = check.momonga;
+  const notes = [];
+  if (check.reason === "project_removal_approved") notes.push("Single project file · Bash risk advisory");
+  if (check.reason === "gh_status_approved") notes.push("Masked GitHub status · Bash risk advisory");
+  if (check.reason === "chat_flagged") notes.push("Permission model declined");
+  if (check.outcome === "unavailable" && check.reason) notes.push(check.reason.replaceAll("_"," "));
+  if (check.reason === "d3_uncertain") notes.push("Manual review required · Approval threshold 99%");
+  if (guard?.status === "scored") notes.push("Momonga · P(safe) "+number(guard.value*100,2,"%"));
+  if (guard?.status === "failed") notes.push("Momonga unavailable · "+guard.value);
+  if (guard?.status === "skipped") {
+    const reason = {
+      github_cli_required: "Direct GitHub fetch refused · Use the GitHub CLI (gh)",
+      too_long: "Momonga skipped · Over 1,024 tokens",
+      context: "Momonga skipped · Tool or policy requires full context",
+      input_too_long: "Check skipped · Input or syntax tree too large",
+      timeout: "Check skipped · Bash parser timed out",
+      refused: "Check skipped · Unsupported Bash command or syntax",
+      error: "Check skipped · Invalid Bash input or parser error",
+      invalid_request: "Check skipped · Missing or unsupported context"
+    };
+    notes.push(reason[guard.value] ?? "Momonga skipped · "+guard.value.replaceAll("_"," "));
+  }
+  if (check.bash) {
+    const count = check.bash.commands;
+    notes.push(["Bash · "+count+(count === 1 ? " command" : " commands"), ...check.bash.effects].join(" · "));
+  }
+  if (risk) notes.push("Bash · Risk "+number(risk.risky*100,2,"%")+" · Needs review "+number(risk.needs_review*100,2,"%"));
+  if (check.risk_error) notes.push("Bash risk unavailable · "+check.risk_error.replaceAll("_"," "));
+  return notes;
+}
+
+let approvalPage, through, showApprovals;
+function renderApprovals(d) {
+  if (approvalPage?.started === d.started && approvalPage.through === d.through &&
+      approvalPage.saved === d.saved && approvalPage.missed === d.missed) return;
+  if (approvalPage && approvalPage.started !== d.started) through = undefined;
+  approvalPage = d;
+  $("approvalTotal").textContent = number(d.saved + d.missed);
+  $("approvalReviewer").textContent = d.reviewer ? "Permission model · "+d.reviewer : "No permission model";
+  $("missed").hidden = !d.missed;
+  $("missed").textContent = "The server could not save details for "+number(d.missed)+(d.missed === 1 ? " approval." : " approvals.");
+  $("pager").hidden = d.saved <= d.page_size;
+  const range = $("pager").hidden ? "" : number(d.through - d.approvals.length + 1)+"–"+number(d.through)+" of "+number(d.saved)+" · ";
+  $("approvalRange").textContent = range+"Since "+new Date(d.started).toLocaleString();
+  $("latest").disabled = $("newer").disabled = d.through === d.saved;
+  $("older").disabled = d.through <= d.page_size;
+  $("noApprovals").hidden = d.saved > 0;
+  $("noApprovals").textContent = !d.reviewer ? "Start the server with --permission-model to see auto-approvals." :
+    d.missed ? "No approval details available." : "The server has not approved any tool calls yet.";
+  const rows = $("approvalRows");
+  rows.replaceChildren();
+  for (const check of d.approvals) {
+    const notes = reviewNotes(check);
+    const tr = row(rows,check.request,[check.tool === "other" ? "Other" : check.tool,time(check.at),"",
+      notes.join("\n") || "—",number(check.ms,1," ms")]);
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = check.score == null ? "Chat approval" : "P(safe) "+number(check.score*100,2,"%");
+    tr.cells[2].append(badge);
+    const date = new Date(check.at).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"});
+    for (const [cell,label] of [[0,"Request #"+check.request],[1,date]]) {
+      const detail = document.createElement("span");
+      detail.className = "muted";
+      detail.textContent = label;
+      tr.cells[cell].append(detail);
+    }
+  }
+}
+
 let key = "", paused = false, timer, pending;
 function statusLabel(text, style = "") {
   $("state").textContent = text;
   $("state").className = "state "+style;
 }
-async function poll() {
+async function poll(once = false) {
   clearTimeout(timer);
-  if (paused || pending) return;
-  pending = new AbortController();
-  const timeout = setTimeout(() => pending.abort(),5000);
+  if ((paused && !once) || pending) return;
+  const request = new AbortController();
+  pending = request;
+  const timeout = setTimeout(() => request.abort(),5000);
+  const url = showApprovals ? "/dashboard/approvals"+(through ? "?through="+through : "") : "/dashboard/metrics";
   try {
-    const response = await fetch("/dashboard/metrics", {
-      headers:key ? {"x-api-key":key} : {}, cache:"no-store", redirect:"error", signal:pending.signal
+    const response = await fetch(url, {
+      headers:key ? {"x-api-key":key} : {}, cache:"no-store", redirect:"error", signal:request.signal
     });
+    if (pending !== request) return;
     if (response.status === 401) {
       $("failure").textContent = key ? "The server rejected the key. Try again." : "";
       key = "";
@@ -396,18 +532,25 @@ async function poll() {
       return;
     }
     if (!response.ok) throw new Error();
-    const snapshot = await response.json();
-    if (paused) return;
+    const d = await response.json();
+    if (pending !== request || (paused && !once)) return;
     if ($("login").open) $("login").close();
-    render(snapshot);
-    statusLabel("Live");
+    if (showApprovals) renderApprovals(d);
+    else renderMetrics(d);
+    const elapsed = Math.max(0, Math.floor((Date.now()-d.started)/1000));
+    $("uptime").textContent = "Uptime "+Math.floor(elapsed/3600)+"h "+Math.floor(elapsed/60)%60+"m";
+    $("updated").textContent = "Updated "+time(Date.now());
+    statusLabel(paused ? "Paused" : "Live",paused ? "wait" : "");
   } catch {
+    if (pending !== request) return;
     if (!paused) statusLabel("Reconnecting","error");
     if ($("login").open) $("failure").textContent = "Cannot connect to the server. Try again.";
   } finally {
     clearTimeout(timeout);
-    pending = null;
-    if (!paused && !$("login").open) timer = setTimeout(poll,1000);
+    if (pending === request) {
+      pending = null;
+      if (!paused && !$("login").open) timer = setTimeout(poll,1000);
+    }
   }
 }
 $("auth").onsubmit = event => {
@@ -416,7 +559,7 @@ $("auth").onsubmit = event => {
   key = $("password").value;
   $("password").value = "";
   $("failure").textContent = "";
-  poll();
+  poll(true);
 };
 $("login").oncancel = () => $("pause").click();
 $("pause").onclick = () => {
@@ -426,10 +569,36 @@ $("pause").onclick = () => {
   $("pause").querySelector("span").textContent = label;
   $("icon").setAttribute("d",paused ? "M2 1l11 6-11 6z" : "M2 1h3v12H2zM9 1h3v12H9z");
   statusLabel(paused ? "Paused" : "Connecting","wait");
-  if (paused) { clearTimeout(timer); pending?.abort(); }
+  if (paused) { clearTimeout(timer); pending?.abort(); pending = null; }
   else poll();
 };
-poll();
+function navigate(end) {
+  through = end;
+  $("approvalScroll").scrollTop = 0;
+  pending?.abort();
+  pending = null;
+  poll(true);
+}
+$("latest").onclick = () => navigate();
+$("older").onclick = () => navigate(approvalPage.through - approvalPage.page_size);
+$("newer").onclick = () => {
+  const end = approvalPage.through + approvalPage.page_size;
+  navigate(end < approvalPage.saved ? end : undefined);
+};
+function route() {
+  showApprovals = location.hash === "#auto-approvals";
+  $("overview").hidden = showApprovals;
+  $("approvals").hidden = !showApprovals;
+  const current = showApprovals ? $("approvalsLink") : $("metricsLink");
+  for (const link of document.querySelectorAll("nav a")) link.removeAttribute("aria-current");
+  current.setAttribute("aria-current","page");
+  document.title = "uzu · "+current.textContent;
+  $("retention").textContent = showApprovals ? "History resets on restart · The dashboard excludes tool arguments" :
+    "In-memory history · Up to 120 requests and 120 checks";
+  navigate();
+}
+window.addEventListener("hashchange",route);
+route();
 </script>
 </body>
 </html>

@@ -99,4 +99,9 @@ pub trait Instance: Send + Sync {
     fn peak_memory_usage(&self) -> Option<usize>;
 }
 
-pub trait State: Send + Sync + Any + 'static {}
+pub trait State: Send + Sync + Any + 'static {
+    /// Bytes of persistent model state, excluding shared weights. Unknown states cannot be budgeted.
+    fn cache_bytes(&self) -> Option<usize> {
+        None
+    }
+}

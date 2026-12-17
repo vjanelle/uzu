@@ -5,12 +5,12 @@ use std::{
     sync::Arc,
 };
 
-use futures::executor::block_on;
+use futures::{FutureExt, executor::block_on};
 use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, CpuBuffer,
         DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
         capture_matcher::{CAPTURE_MATCHER, CaptureMatcherSpan},
         gpu_types::trie::TrieNode as TrieNodeGpu,
@@ -26,6 +26,7 @@ use crate::{
     },
     engine::language_model::{
         LanguageModel,
+        batch::{Completion, Dispatch, Registration},
         grammar::Grammar,
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
@@ -52,6 +53,8 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    batch_pool: Option<Arc<B::AllocationPool>>,
+    registration: Option<Registration<'a>>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -66,6 +69,7 @@ enum GenerationJob<B: Backend> {
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[Pending<B>]>,
+        batch_completion: Option<Completion>,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -134,10 +138,14 @@ impl<B: Backend> GenerationJob<B> {
                 hidden_features,
                 capture_span,
                 pendings,
+                batch_completion,
             } => {
                 let _span = CpuSpan::start(timestamps, "resolve");
                 for pending in pendings {
                     wait(pending, timestamps).await.map_err(LanguageModelStreamError::Backend)?;
+                }
+                if let Some(completion) = batch_completion {
+                    completion.await.map_err(DecoderError::Batch)?;
                 }
                 drop(tree_draft);
                 drop(trie_seeds);
@@ -311,6 +319,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            registration: None,
+            batch_pool: None,
         })
     }
 
@@ -340,17 +350,24 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(resolved)
     }
 
-    pub fn prefill(
+    async fn prefill(
         &mut self,
         input: &[LanguageModelInput<'_>],
-    ) -> Result<GenerationJob<B>, LanguageModelStreamError<B>> {
+        cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Option<GenerationJob<B>>, LanguageModelStreamError<B>> {
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
         // NOTE: this is required for attention correctness (hardcoded suffix
         // capacity). This is really bad design, attention should be rewritten to
         // allow on-demand suffix length
-        let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+        // A server prompt yields the GPU between chunks, even if a decode
+        // stream arrives after we planned this prompt.
+        let batch_size = if cancelled.is_some() {
+            512
+        } else {
+            ATTENTION_SUFFIX_CAPACITY as usize
+        };
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
@@ -372,8 +389,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
                     let part_length = vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
                     total_input_length += part_length;
-                    max_batch_length = max_batch_length.max(part_length.min(batch_size));
-                    number_of_batches += part_length.div_ceil(batch_size);
+                    let image_batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+                    max_batch_length = max_batch_length.max(part_length.min(image_batch_size));
+                    number_of_batches += part_length.div_ceil(image_batch_size);
                 },
             }
         }
@@ -404,7 +422,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .map_err(LanguageModelStreamError::Backend)?;
 
         let mut command_buffer = self.start_recording("prefill")?;
-        let mut pendings = Vec::with_capacity(number_of_batches);
+        let mut pendings = Vec::new();
 
         command_buffer.debug_point(&format!(
             "prefill at context {}, suffix {} ({} batches)",
@@ -438,8 +456,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         &mut command_buffer,
                         &mut pendings,
                     )?;
-                    pendings.push(command_buffer.end_encoding().submit());
-                    command_buffer = self.start_recording("prefill")?;
                 },
                 LanguageModelInput::Image {
                     image,
@@ -454,6 +470,16 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &mut command_buffer,
                 )?,
             }
+            pendings.push(command_buffer.end_encoding().submit());
+            if let Some(cancelled) = cancelled {
+                for pending in pendings.drain(..) {
+                    wait(pending.yield_while_waiting(), self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+                }
+                if cancelled() {
+                    return Ok(None);
+                }
+            }
+            command_buffer = self.start_recording("prefill")?;
         }
 
         if self.model.decoder.prefill_cache_skips_trailing_layers() && final_chunk.len() > 1 {
@@ -557,7 +583,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         pendings.push(command_buffer.end_encoding().submit());
 
-        Ok(GenerationJob::Pending {
+        Ok(Some(GenerationJob::Pending {
             output_norm,
             output_tokens: output_token,
             batch_dim,
@@ -567,8 +593,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_seeds: None,
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
+            batch_completion: None,
             pendings: pendings.into_boxed_slice(),
-        })
+        }))
     }
 
     /// `target_accept_len`: `last_job`'s target accept, encoded behind the draft.
@@ -591,7 +618,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut cpu_token = None;
         let mut trie_cpu = None;
         let mut tree_draft = None;
-        let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
+        let (mut batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
@@ -726,12 +753,40 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (n-gram layers)"))?;
         }
-        let decoder_output = self.model.decoder.finish(
-            pass,
-            &batch_dim,
-            &mut self.model_state.transformer_state,
-            &mut command_buffer,
-        )?;
+        let dispatch = if self.registration.is_some()
+            && self
+                .model
+                .batcher
+                .can_join(batch_dim.size(), speculator_pendings.is_some() && self.model.decoder.has_ngram_embeddings())
+        {
+            let pass = self.model.decoder.encode_batch_prefix(
+                pass,
+                &batch_dim,
+                &mut self.model_state.transformer_state,
+                &mut command_buffer,
+            )?;
+            self.model.batcher.finish(
+                &self.model.engine.context,
+                &self.model.decoder,
+                pass,
+                &mut batch_dim,
+                &mut self.model_state.transformer_state,
+            )?
+        } else {
+            Dispatch::Solo(pass)
+        };
+        let (decoder_output, batch_input) = match dispatch {
+            Dispatch::Solo(pass) => (
+                self.model.decoder.finish(
+                    pass,
+                    &batch_dim,
+                    &mut self.model_state.transformer_state,
+                    &mut command_buffer,
+                )?,
+                None,
+            ),
+            Dispatch::Batch(output, input) => (output, Some(input)),
+        };
         drop(encode_span);
 
         let mut ngram_ahead = None;
@@ -807,6 +862,28 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
         }
 
+        let batch_completion = if let Some(input) = batch_input {
+            // All session-local work must reach the queue before the shared pass.
+            pendings.push(command_buffer.end_encoding().submit());
+            let (completion, pool) = match input.submit().await {
+                Ok(submitted) => submitted,
+                Err(error) => {
+                    // A peer failed before submission. Our own prefix and
+                    // proposal can still reference the input and cache.
+                    pendings.extend(speculator_pendings.take().into_iter().flatten());
+                    for pending in pendings {
+                        let _ = wait(pending, self.options.timestamps.as_ref()).await;
+                    }
+                    return Err(error.into());
+                },
+            };
+            self.batch_pool = Some(pool);
+            command_buffer = self.start_recording(&format!("decode {round} (sample)"))?;
+            Some(completion)
+        } else {
+            None
+        };
+
         if self.options.grammar.is_some() {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (sample and accept)"))?;
@@ -876,7 +953,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .model
             .sampling
             .encode(
-                &decoder_output.logits.unwrap(),
+                decoder_output.logits.as_ref().unwrap(),
                 seeds,
                 bitmask.as_ref(),
                 self.context_ring.as_ref(),
@@ -941,6 +1018,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_seeds,
             hidden_features: decoder_output.hidden_features,
             capture_span,
+            batch_completion,
             pendings: pendings.into_boxed_slice(),
         };
 
@@ -1180,13 +1258,41 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
         let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
-        let job = submitter.prefill(input)?;
+        // Without a cancellation callback prefill only records commands.
+        let job = submitter.prefill(input, None).now_or_never().expect("synchronous prefill")?.unwrap();
 
         Ok(Self {
             submitter,
             emitting: None,
             job: Some(job),
         })
+    }
+
+    /// Schedule one prompt chunk at a time. Cancellation takes effect at a
+    /// chunk boundary after submitted work has finished. Poll to completion
+    /// and discard the partial state if this returns `Ok(None)`.
+    pub async fn new_scheduled(
+        model: &'a LanguageModel<B>,
+        input: &[LanguageModelInput<'_>],
+        model_state: &'a mut LanguageModelState<B>,
+        options: LanguageModelStreamOptions,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<Option<Self>, LanguageModelStreamError<B>> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
+        let Some(job) = submitter.prefill(input, Some(&cancelled)).await? else {
+            return Ok(None);
+        };
+        if B::NAME == "metal" && submitter.options.timestamps.is_none() && model.decoder.supports_decode_batch() {
+            submitter.registration = Some(model.batcher.register());
+        }
+        Ok(Some(Self {
+            submitter,
+            emitting: None,
+            job: Some(job),
+        }))
     }
 
     pub fn closed(&self) -> bool {
@@ -1268,6 +1374,8 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        // Drop can run this synchronously. Never join another stream here.
+        self.submitter.registration.take();
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
@@ -1330,3 +1438,7 @@ impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/engine/language_model/prefill_test.rs"]
+mod tests;

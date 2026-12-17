@@ -62,6 +62,10 @@ pub struct NGramInjectionState<B: Backend> {
 }
 
 impl<B: Backend> NGramInjectionState<B> {
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.conv_state.allocated_bytes() + self.pending_conv_state.allocated_bytes()
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

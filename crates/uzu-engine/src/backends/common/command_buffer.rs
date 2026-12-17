@@ -82,6 +82,14 @@ pub trait CommandBufferExecutable<B: Backend>: Send {
 }
 
 pub trait CommandBufferPending<B: Backend>: Send {
+    /// Skip short-latency polling for long work such as prompt chunks.
+    fn yield_while_waiting(self) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+
     fn wait_until_completed(
         self
     ) -> impl Future<Output = Result<<B::CommandBuffer as CommandBuffer<B>>::Completed, B::Error>> + Send;

@@ -101,17 +101,60 @@ fn chat_cli_accepts_no_waiting_but_requires_active_capacity() {
         let Some(Commands::Server {
             max_parallel,
             queue_depth,
+            prefix_cache_mib,
             ..
         }) = parse(args).unwrap().command
         else {
             panic!("expected server command");
         };
-        (max_parallel.get(), queue_depth)
+        (max_parallel.get(), queue_depth, prefix_cache_mib)
     };
-    assert_eq!(limits(&[]), (8, 32));
-    assert_eq!(limits(&["--max-parallel", "2", "--queue-depth", "0"]), (2, 0));
+    assert_eq!(limits(&[]), (8, 32, 8192));
+    assert_eq!(limits(&["--max-parallel", "2", "--queue-depth", "0", "--prefix-cache-mib", "0"]), (2, 0, 0));
     assert!(parse(&["--max-parallel", "0"]).is_err());
     assert!(parse(&["--queue-depth", "-1"]).is_err());
+}
+
+#[tokio::test]
+async fn idle_budget_is_independent_of_admission_and_evicts_by_last_use() {
+    use std::sync::OnceLock;
+    let pool = Pool::with_cache(1, 1, 10, |slot: &OnceLock<usize>| slot.get().copied(), OnceLock::new).unwrap();
+    let put = async |size| {
+        let slot = pool.admit().unwrap().await.lease(|_| None::<()>);
+        slot.set(size).unwrap();
+    };
+    put(2).await;
+    put(3).await;
+    put(4).await;
+    let stats = pool.cache_stats();
+    assert_eq!((stats.idle, stats.bytes, stats.evictions), (3, 9, 0));
+    let active = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()));
+    assert_eq!(pool.cache_stats().bytes, 7);
+    let mut waiting = pool.admit().unwrap();
+    assert!(waiting.as_mut().now_or_never().is_none());
+    assert!(pool.admit().is_none());
+    drop(active);
+    let next = waiting.await.lease(|_| None::<()>);
+    next.set(6).unwrap();
+    drop(next);
+    // Only the most recently used entry (2) and the new one (6) fit.
+    let stats = pool.cache_stats();
+    assert_eq!((stats.idle, stats.bytes, stats.evictions), (2, 8, 2));
+    put(11).await;
+    let stats = pool.cache_stats();
+    assert_eq!((stats.idle, stats.bytes, stats.evictions), (2, 8, 3));
+    let kept = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()));
+    assert_eq!(kept.get(), Some(&2));
+}
+
+#[tokio::test]
+async fn disabled_and_unmeasured_state_never_enter_the_idle_cache() {
+    for (budget, size) in [(0, Some(8)), (8, None), (8, Some(0))] {
+        let pool = Pool::with_cache(1, 0, budget, |size| *size, move || size).unwrap();
+        drop(pool.reserve().unwrap().await);
+        assert_eq!(pool.cache_stats().idle, 0);
+        assert!(pool.reserve().unwrap().now_or_never().is_some());
+    }
 }
 
 struct PendingSearch;
@@ -332,6 +375,7 @@ mod isolation {
                     return Err("failed generation".into());
                 }
                 Ok(chat_message::Output {
+                    reasoning: Some("stored reasoning".into()),
                     text: input[0].text(),
                     finish_reason: Some(ChatReplyFinishReason::Stop),
                     ..Default::default()
@@ -429,6 +473,148 @@ mod isolation {
             assert_eq!(value.get("error").is_some(), text == "broken", "{value}");
         }
     }
+    #[tokio::test]
+    async fn both_apis_resume_interleaved_conversations_without_a_client_id() {
+        let pool = pool(2, 0).await;
+        let client = client(pool.clone(), None, false).await;
+        let routes = [("/v1/chat/completions", "A"), ("/v1/messages", "B")];
+        for turn in 0..3 {
+            for (path, text) in routes {
+                let mut messages = vec![json!({"role":"user","content":text})];
+                for _ in 0..turn {
+                    // The client omits reasoning. Only the original session can retain it.
+                    messages.push(json!({"role":"assistant","content":text}));
+                    messages.push(json!({"role":"user","content":"more"}));
+                }
+                let body = json!({"model":"local","messages":messages,"max_tokens":8,"stream":turn == 1});
+                let reply = client.post(path).json(&body).dispatch().await;
+                assert_eq!(reply.status(), Status::Ok);
+                let _ = reply.into_bytes().await.unwrap();
+                let latest = pool.reserve().unwrap().await;
+                let history = latest.session().await.unwrap().messages().await;
+                assert_eq!(history.len(), messages.len() + 1);
+                assert_eq!(history[0].text().as_deref(), Some(text));
+                assert_eq!(history[1].reasoning().as_deref(), Some("stored reasoning"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_branches_share_one_permit_without_losing_their_histories() {
+        use dashboard::CacheStatus;
+        let instance = instance(Echo::default()).await;
+        let pool = Pool::with_cache(1, 1, 3, |_| Some(1), move || ChatSlot::new(instance.clone(), false)).unwrap();
+        let user = |text: &str| ChatMessage::user().with_text(text.into());
+        let session_id = Some("same session");
+        let mut pending = pool.admit().unwrap();
+        let mut branches = Vec::new();
+        for text in ["first", "second", "third"] {
+            let prompt = vec![user(text)];
+            let (slot, status) = pending.await.chat(&prompt, session_id, true);
+            assert!(
+                status
+                    == if branches.is_empty() {
+                        CacheStatus::NoIdleMatch
+                    } else {
+                        CacheStatus::HistoryChanged
+                    }
+            );
+            pending = pool.admit().unwrap();
+            assert!(pending.as_mut().now_or_never().is_none());
+            let (session, input) = slot.prepare_chat(prompt, session_id, true).await.unwrap();
+            session.reply(input, Default::default()).await.unwrap();
+            let mut messages = session.messages().await;
+            messages.push(user("continue"));
+            branches.push(messages);
+        }
+        drop(pending);
+        for messages in branches {
+            let (slot, status) = pool.admit().unwrap().await.chat(&messages, session_id, true);
+            assert!(status == CacheStatus::Matched);
+            let (_, input) = slot.prepare_chat(messages, session_id, true).await.unwrap();
+            assert_eq!(input, [user("continue")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_id_breaks_ties_but_cannot_authorize_reuse_after_an_edit() {
+        let pool = pool(2, 0).await;
+        let client = client(pool.clone(), None, false).await;
+        let first = "147b2536-af10-4d76-9a1b-dfc8fd8932f1";
+        let second = "147b2536-af10-4d76-9a1b-dfc8fd8932f2";
+        let send = async |id: &str, messages: Value| {
+            let body = json!({"model":"local","max_tokens":8,"messages":messages,
+                "metadata":{"user_id":json!({"session_id":id}).to_string()}});
+            let reply = client.post("/v1/messages").json(&body).dispatch().await;
+            assert_eq!(reply.status(), Status::Ok);
+            assert!(reply.into_json::<Value>().await.unwrap().get("error").is_none());
+            pool.reserve().unwrap().await
+        };
+        let original = json!([{"role":"user","content":"same"}]);
+        let marker = send(first, original.clone()).await.review.clone();
+        let other = send(second, original).await.review.clone();
+        assert!(!Arc::ptr_eq(&marker, &other));
+        let more = json!([{"role":"user","content":"same"},{"role":"assistant","content":"same"},
+            {"role":"user","content":"more"}]);
+        assert!(Arc::ptr_eq(&marker, &send(first, more).await.review));
+        let edited = send(first, json!([{"role":"user","content":"edited"}])).await;
+        assert!(!Arc::ptr_eq(&marker, &edited.review));
+        let history = edited.session().await.unwrap().messages().await;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].text().as_deref(), Some("edited"));
+    }
+
+    #[tokio::test]
+    async fn reassignment_clears_omitted_reasoning_even_when_visible_messages_match() {
+        for (old, new) in [(Some("A"), Some("B")), (Some("A"), None), (None, Some("B"))] {
+            let pool = pool(1, 0).await;
+            let first = vec![ChatMessage::user().with_text("same".into())];
+            let (slot, _) = pool.admit().unwrap().await.chat(&first, old, true);
+            let (session, input) = slot.prepare_chat(first.clone(), old, true).await.unwrap();
+            let reply = session.reply(input, Default::default()).await.unwrap();
+            assert!(reply[0].message.reasoning().is_some());
+            drop(slot);
+            let mut more = first;
+            more.push(ChatMessage::assistant().with_text("same".into()));
+            more.push(ChatMessage::user().with_text("more".into()));
+            let (slot, _) = pool.admit().unwrap().await.chat(&more, new, true);
+            let (session, input) = slot.prepare_chat(more.clone(), new, true).await.unwrap();
+            assert_eq!(input, more);
+            assert!(session.messages().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_match_does_not_block_and_a_miss_replaces_the_oldest_idle_slot() {
+        let pool = pool(2, 0).await;
+        let user = |text: &str| ChatMessage::user().with_text(text.into());
+        let (a, _) = pool.admit().unwrap().await.chat(&[user("A")], None, true);
+        let session = a.session().await.unwrap();
+        session.reply(vec![user("A")], Default::default()).await.unwrap();
+        let mut more = session.messages().await;
+        more.push(user("more"));
+        let (b, _) = pool.admit().unwrap().now_or_never().unwrap().chat(&more, None, true);
+        b.session().await.unwrap().reply(more, Default::default()).await.unwrap();
+        assert!(!Arc::ptr_eq(&a.review, &b.review));
+        assert!(pool.admit().is_none());
+        let shorter = a.review.clone();
+        let longer = b.review.clone();
+        let mut continuation = b.session().await.unwrap().messages().await;
+        continuation.push(user("again"));
+        drop(b);
+        drop(a);
+        // Both histories match. The longer history wins even though the shorter one is more recent.
+        let (next, _) = pool.admit().unwrap().await.chat(&continuation, None, true);
+        assert!(Arc::ptr_eq(&next.review, &longer));
+        drop(next);
+        let (next, _) = pool.admit().unwrap().await.chat(&[user("C")], None, true);
+        assert!(!Arc::ptr_eq(&next.review, &shorter));
+        drop(next);
+        assert_eq!(pool.cache_stats().evictions, 1);
+        let (resumed, _) = pool.admit().unwrap().await.chat(&continuation, None, true);
+        assert!(Arc::ptr_eq(&resumed.review, &longer));
+    }
+
     #[tokio::test]
     async fn slots_isolate_history_and_reset_on_an_unrelated_prompt() {
         let pool = pool(2, 0).await;

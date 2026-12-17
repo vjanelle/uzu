@@ -16,6 +16,12 @@ pub struct LanguageModelState<B: Backend> {
 }
 
 impl<B: Backend> LanguageModelState<B> {
+    pub fn cache_bytes(&self) -> usize {
+        self.tokens.capacity() * size_of::<u64>()
+            + self.transformer_state.cache_bytes()
+            + self.speculator_state.as_ref().map_or(0, DFlashState::cache_bytes)
+    }
+
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
     }

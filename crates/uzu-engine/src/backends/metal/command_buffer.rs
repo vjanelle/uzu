@@ -341,20 +341,27 @@ impl CommandBufferExecutable<Metal> for MetalCommandBufferExecutable {
         self.context.command_queue.commit_with_options(&[&self.command_buffer], &options);
 
         MetalCommandBufferPending {
+            poll: true,
             receiver,
         }
     }
 }
 
 pub struct MetalCommandBufferPending {
+    poll: bool,
     receiver: mpsc::UnboundedReceiver<Result<(Duration, Box<[TimestampSpan]>), MetalError>>,
 }
 
 impl CommandBufferPending<Metal> for MetalCommandBufferPending {
+    fn yield_while_waiting(mut self) -> Self {
+        self.poll = false;
+        self
+    }
+
     async fn wait_until_completed(mut self) -> Result<MetalCommandBufferCompleted, MetalError> {
         let start = std::time::Instant::now();
         let (gpu_execution_time, timestamps) = loop {
-            if start.elapsed() >= Duration::from_millis(50) {
+            if !self.poll || start.elapsed() >= Duration::from_millis(50) {
                 break self.receiver.recv().await.map_err(|_| MetalError::CommandBufferWait)?;
             }
             match self.receiver.try_recv() {

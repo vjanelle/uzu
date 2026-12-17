@@ -23,7 +23,7 @@ use uzu::session::chat::{ChatSessionError, ChatSessionStreamChunk};
 
 use super::{
     ChatState,
-    chat_completions::{cancel_and_drain, prepare_chat},
+    chat_completions::cancel_and_drain,
     chat_tool_calls::withhold_stream_text,
     dashboard::{Api, Dashboard, Turn},
     pool::Lease,
@@ -134,7 +134,7 @@ pub async fn messages(
         },
         None => None,
     };
-    let reservation = chat.pool.reserve().ok_or_else(overloaded)?;
+    let reservation = chat.pool.admit().ok_or_else(overloaded)?;
     let (sender, rx) = mpsc::unbounded_channel();
     let content_type = if input.stream {
         ContentType::EventStream
@@ -158,15 +158,20 @@ pub async fn messages(
         .map(|r| r.history.begin(input.session.as_deref(), input.review.as_ref(), &input.messages))
         .unwrap_or_default();
     tokio::spawn(async move {
-        let slot = tokio::select! {
+        let admission = tokio::select! {
             biased;
             () = output.sender.closed() => return,
-            slot = reservation => Arc::new(slot),
+            admission = reservation => admission,
         };
         if let Some((provider, search)) = search {
+            let _permit = admission;
             run_search(provider, search, input.model, turn, output).await;
             return;
         }
+        let (slot, cache) = admission.chat(&input.messages, input.session.as_deref(), prefix_cache);
+        let slot = Arc::new(slot);
+        let mut turn = turn;
+        turn.cache = Some(cache);
         if let Some(reviewer) = &mut reviewer {
             reviewer.slot = Some(slot.clone());
         }
@@ -208,8 +213,10 @@ async fn generate(
     let tools = !input.tool_names.is_empty();
     let (token, previous) = history;
     let intent = input.review.as_mut().and_then(|review| review.prepare(&input.messages, previous));
-    let (session, messages) =
-        prepare_chat(slot, std::mem::take(&mut input.messages), prefix_cache).await.map_err(|e| e.to_string())?;
+    let (session, messages) = slot
+        .prepare_chat(std::mem::take(&mut input.messages), input.session.as_deref(), prefix_cache)
+        .await
+        .map_err(|e| e.to_string())?;
     if out.sender.is_closed() {
         return Ok(());
     }

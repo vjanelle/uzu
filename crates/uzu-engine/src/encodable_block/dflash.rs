@@ -39,6 +39,10 @@ pub struct DFlashState<B: Backend> {
 }
 
 impl<B: Backend> DFlashState<B> {
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.layer_states.iter().map(|state| state.cache_bytes()).sum()
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }

@@ -8,17 +8,38 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(super) struct Pool<T> {
     capacity: Arc<Semaphore>,
     active: Arc<Semaphore>,
-    idle: Mutex<Vec<T>>,
+    slots: Mutex<Slots<T>>,
+    prepare: fn(&T) -> Option<usize>,
     create: Box<dyn Fn() -> T + Send + Sync>,
 }
 
-pub(super) type Reservation<T> = BoxFuture<'static, Lease<T>>;
+struct Slots<T> {
+    // Oldest first. The weight of an idle session cannot change until it is leased.
+    idle: Vec<(T, usize)>,
+    used: usize,
+    budget: usize,
+    evictions: usize,
+}
 
-pub(super) struct Lease<T> {
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct CacheStats {
+    pub idle: usize,
+    pub bytes: usize,
+    pub budget: usize,
+    pub evictions: usize,
+}
+
+pub(super) type Reservation<T> = BoxFuture<'static, Admission<T>>;
+
+pub(super) struct Admission<T> {
     pool: Arc<Pool<T>>,
-    value: Option<T>,
     _active: OwnedSemaphorePermit,
     _capacity: OwnedSemaphorePermit,
+}
+
+pub(super) struct Lease<T> {
+    admission: Admission<T>,
+    value: Option<T>,
 }
 
 impl<T: Send + 'static> Pool<T> {
@@ -27,17 +48,48 @@ impl<T: Send + 'static> Pool<T> {
         queued: usize,
         create: impl Fn() -> T + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
+        // Without byte accounting, keep the original limit of one session per permit.
+        Self::with_cache(parallel, queued, parallel, |_| Some(1), create)
+    }
+
+    pub fn with_cache(
+        parallel: usize,
+        queued: usize,
+        budget: usize,
+        prepare: fn(&T) -> Option<usize>,
+        create: impl Fn() -> T + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         ensure!(parallel > 0, "--max-parallel must be positive");
         ensure!(parallel.saturating_add(queued) <= Semaphore::MAX_PERMITS, "chat capacity is too large");
         Ok(Arc::new(Self {
             capacity: Arc::new(Semaphore::new(parallel + queued)),
             active: Arc::new(Semaphore::new(parallel)),
-            idle: Mutex::default(),
+            slots: Mutex::new(Slots {
+                idle: Vec::new(),
+                used: 0,
+                budget,
+                evictions: 0,
+            }),
+            prepare,
             create: Box::new(create),
         }))
     }
 
-    pub fn reserve(self: &Arc<Self>) -> Option<Reservation<T>> {
+    pub fn cache_stats(&self) -> CacheStats {
+        let slots = self.slots.lock().unwrap();
+        CacheStats {
+            idle: slots.idle.len(),
+            bytes: slots.used,
+            budget: slots.budget,
+            evictions: slots.evictions,
+        }
+    }
+
+    pub fn reserve(self: &Arc<Self>) -> Option<BoxFuture<'static, Lease<T>>> {
+        Some(self.admit()?.map(Admission::any).boxed())
+    }
+
+    pub fn admit(self: &Arc<Self>) -> Option<Reservation<T>> {
         let capacity = self.capacity.clone().try_acquire_owned().ok()?;
         // Join the FIFO before spawning the response task. An exhausted task
         // budget would let the first poll yield before Tokio queues this request.
@@ -50,15 +102,40 @@ impl<T: Send + 'static> Pool<T> {
                 None => wait.await,
             }
             .expect("the pool never closes its semaphore");
-            let idle = pool.idle.lock().unwrap().pop();
-            let value = Some(idle.unwrap_or_else(|| (pool.create)()));
-            Lease {
+            Admission {
                 pool,
-                value,
                 _active: active,
                 _capacity: capacity,
             }
         }))
+    }
+}
+
+impl<T> Admission<T> {
+    pub fn any(self) -> Lease<T> {
+        self.lease(|_| Some(()))
+    }
+
+    // A miss needs a fresh session. The next queued request may still need the
+    // most recently released session, even if every permit is in use.
+    pub fn lease<K: Ord>(
+        self,
+        mut rank: impl FnMut(&T) -> Option<K>,
+    ) -> Lease<T> {
+        let idle = {
+            let mut slots = self.pool.slots.lock().unwrap();
+            let best = slots.idle.iter().enumerate().filter_map(|(i, (slot, _))| rank(slot).map(|key| (key, i))).max();
+            best.map(|(_, index)| {
+                let (value, weight) = slots.idle.remove(index);
+                slots.used -= weight;
+                value
+            })
+        };
+        let value = idle.unwrap_or_else(|| (self.pool.create)());
+        Lease {
+            admission: self,
+            value: Some(value),
+        }
     }
 }
 
@@ -72,7 +149,28 @@ impl<T> std::ops::Deref for Lease<T> {
 impl<T> Drop for Lease<T> {
     fn drop(&mut self) {
         // Publish the session before the active permit wakes the next waiter.
-        self.pool.idle.lock().unwrap().push(self.value.take().unwrap());
+        let value = self.value.take().unwrap();
+        let pool = &self.admission.pool;
+        let weight = (pool.prepare)(&value);
+        if weight == Some(0) {
+            return;
+        }
+        // Drop GPU buffers outside the pool lock. An oversized entry should
+        // never evict useful smaller sessions just to be discarded itself.
+        let mut evicted = Vec::new();
+        let mut slots = pool.slots.lock().unwrap();
+        let Some(weight) = weight.filter(|&n| n <= slots.budget) else {
+            slots.evictions += 1;
+            return;
+        };
+        while slots.used > slots.budget - weight {
+            let (oldest, size) = slots.idle.remove(0);
+            slots.used -= size;
+            slots.evictions += 1;
+            evicted.push(oldest);
+        }
+        slots.used += weight;
+        slots.idle.push((value, weight));
     }
 }
 

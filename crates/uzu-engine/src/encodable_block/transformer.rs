@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder},
+    backends::common::{Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Encoder},
     config::transformer::TransformerConfig,
     data_type::DataType,
     encodable_block::{
@@ -300,7 +300,56 @@ impl<B: Backend> TransformerPass<B> {
     }
 }
 
+/// Pack complete rows. Additive and gated residuals both store rows contiguously.
+pub(super) fn pack_rows<'a, B: Backend>(
+    buffers: impl Iterator<Item = &'a B::ScratchBuffer> + Clone,
+    command_buffer: &mut Encoder<B>,
+) -> Result<B::ScratchBuffer, B::Error> {
+    let mut packed = command_buffer.allocate_scratch(buffers.clone().map(Buffer::size).sum())?;
+    let mut offset = 0;
+    for buffer in buffers {
+        let end = offset + buffer.size();
+        command_buffer.encode_copy(buffer, (&mut packed).subrange_mut(offset..end));
+        offset = end;
+    }
+    Ok(packed)
+}
+
+pub(super) fn split_rows<B: Backend>(
+    packed: &B::ScratchBuffer,
+    rows: u32,
+    sizes: impl Iterator<Item = u32>,
+    command_buffer: &mut Encoder<B>,
+) -> Result<Vec<B::ScratchBuffer>, B::Error> {
+    let stride = packed.size() / rows as usize;
+    let mut offset = 0;
+    let mut outputs = Vec::new();
+    for size in sizes {
+        let end = offset + size as usize * stride;
+        let mut output = command_buffer.allocate_scratch(end - offset)?;
+        command_buffer.encode_copy(packed.subrange(offset..end), &mut output);
+        outputs.push(output);
+        offset = end;
+    }
+    debug_assert_eq!(offset, packed.size());
+    Ok(outputs)
+}
+
 impl<B: Backend> TransformerState<B> {
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.states.iter().map(|state| state.cache_bytes()).sum::<usize>()
+            + self.stream_ops.iter().map(StreamOpStates::cache_bytes).sum::<usize>()
+    }
+
+    /// Transfer the session to a synchronous decode batch until encoding ends.
+    pub(crate) fn take_for_batch(&mut self) -> Self {
+        Self {
+            states: std::mem::take(&mut self.states),
+            stream_ops: std::mem::take(&mut self.stream_ops),
+            context_length: self.context_length,
+        }
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -665,6 +714,91 @@ impl<B: Backend> Transformer<B> {
             output_range,
             next_step: until,
         })
+    }
+
+    fn batch_start(&self) -> usize {
+        self.schedule
+            .cache_steps
+            .iter()
+            .rposition(|step| !self.layer(step.layer).supports_decode_batch())
+            .map_or(0, |step| step + 1)
+    }
+
+    pub(super) fn supports_decode_batch(&self) -> bool {
+        !matches!(self.residual_head, ResidualHead::BlockAttention(_))
+            && self.schedule.readout_steps.is_empty()
+            && self.batch_start() < self.schedule.cache_steps.len()
+    }
+
+    pub(super) fn encode_batch_prefix(
+        &self,
+        pass: TransformerPass<B>,
+        topology: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
+        self.encode_steps(pass, self.batch_start(), None::<&B::ScratchBuffer>, topology, Some(state), command_buffer)
+    }
+
+    /// Only the feed-forward sublayer sees rows from other sessions. Each
+    /// mixer uses its own cache, sequence positions and speculative tree.
+    pub(super) fn finish_batch(
+        &self,
+        lanes: Vec<(TransformerPass<B>, &BatchTopology<B>, &mut TransformerState<B>)>,
+        rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Vec<TransformerEncodeOutput<B>>, TransformerEncodeError<B>> {
+        debug_assert!(self.supports_decode_batch());
+        let first = self.batch_start();
+        let (mut streams, mut lanes): (Vec<_>, Vec<_>) = lanes
+            .into_iter()
+            .map(|(pass, topology, state)| {
+                debug_assert_eq!(pass.next_step, first);
+                (pass.stream, (topology, state, pass.hidden_features))
+            })
+            .unzip();
+
+        let mut mixed = Vec::with_capacity(lanes.len());
+        for step in &self.schedule.cache_steps[first..] {
+            let layer = self.layer(step.layer);
+            for (stream, (topology, state, _)) in streams.drain(..).zip(&mut lanes) {
+                let mixer = match step.state {
+                    StepState::Owned(id) => MaybeMut::Mut(state.states[id.0 as usize].as_mut()),
+                    StepState::Shared(id) => MaybeMut::Const(state.states[id.0 as usize].as_ref()),
+                };
+                mixed.push(layer.encode_mixer(stream, topology, Some(mixer), command_buffer)?.into_single().unwrap());
+            }
+            let packed = pack_rows::<B>(mixed.iter(), command_buffer).map_err(TransformerEncodeError::Backend)?;
+            mixed.clear();
+            let output = layer.encode_mlp(ResidualStream::Single(packed), rows, command_buffer)?.into_single().unwrap();
+            let parts =
+                split_rows::<B>(&output, rows, lanes.iter().map(|(topology, _, _)| topology.size()), command_buffer)
+                    .map_err(TransformerEncodeError::Backend)?;
+            for (part, (topology, _, features)) in parts.into_iter().zip(&mut lanes) {
+                let stream = ResidualStream::Single(part);
+                if step.captures_hidden {
+                    features.push(
+                        self.residual_head
+                            .capture_hidden_feature(&stream, topology.size(), command_buffer)
+                            .map_err(TransformerEncodeError::Backend)?,
+                    );
+                }
+                streams.push(stream);
+            }
+        }
+        streams
+            .into_iter()
+            .zip(lanes)
+            .map(|(stream, (topology, state, hidden_features))| {
+                let pass = TransformerPass {
+                    stream,
+                    hidden_features,
+                    next_step: self.schedule.cache_steps.len(),
+                    output_range: Some((0..topology.size()).into()),
+                };
+                self.finish(pass, None::<&B::ScratchBuffer>, topology, Some(state), command_buffer)
+            })
+            .collect()
     }
 
     /// Encodes all remaining layers, see [`Self::encode_pre_ngram`].

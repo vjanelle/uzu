@@ -20,6 +20,7 @@ use crate::{
 };
 pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde::Unsupported};
 
+mod batch;
 pub mod grammar;
 pub mod state;
 pub mod stream;
@@ -27,6 +28,7 @@ pub mod stream;
 pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
+    batcher: batch::DecodeBatcher<B>,
     speculator: Option<DFlashTfmSpeculator<B>>,
     sampling: Sampling<B>,
     context_ring_update: <B::Kernels as Kernels<B>>::ContextRingUpdateKernel,
@@ -140,6 +142,7 @@ impl<B: Backend> Engine<B> {
 
         Ok(LanguageModel {
             engine: self.clone(),
+            batcher: batch::DecodeBatcher::new(),
             decoder,
             speculator,
             sampling,

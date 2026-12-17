@@ -15,6 +15,7 @@ use crate::{
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
         transformer::{
             NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState,
+            pack_rows, split_rows,
         },
         transformer_layer::TransformerLayerError,
     },
@@ -23,6 +24,8 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum DecoderError<B: Backend> {
+    #[error("Shared decode pass failed: {0}")]
+    Batch(String),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Embedding error: {0}")]
@@ -269,6 +272,53 @@ impl<B: Backend> Decoder<B> {
             hidden_features: transformer_output.hidden_features,
             final_hidden: transformer_output.output,
         })
+    }
+
+    pub(crate) fn supports_decode_batch(&self) -> bool {
+        self.per_layer_embedding.is_none() && self.transformer.supports_decode_batch()
+    }
+
+    pub(crate) fn encode_batch_prefix(
+        &self,
+        mut pass: DecoderPass<B>,
+        topology: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<DecoderPass<B>, DecoderError<B>> {
+        pass.transformer = self.transformer.encode_batch_prefix(pass.transformer, topology, state, command_buffer)?;
+        Ok(pass)
+    }
+
+    pub(crate) fn finish_batch(
+        &self,
+        lanes: Vec<(DecoderPass<B>, &BatchTopology<B>, &mut TransformerState<B>)>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Vec<DecoderEncodeOutput<B>>, DecoderError<B>> {
+        let sizes: Vec<_> = lanes.iter().map(|(_, topology, _)| topology.size()).collect();
+        let rows = sizes.iter().sum();
+        let passes = lanes.into_iter().map(|(pass, topology, state)| (pass.transformer, topology, state)).collect();
+        let outputs = self.transformer.finish_batch(passes, rows, command_buffer)?;
+        let hidden = pack_rows::<B>(outputs.iter().map(|o| o.output.as_ref().unwrap()), command_buffer)
+            .map_err(DecoderError::Backend)?;
+        let logits = self.embedding.encode_readout(
+            &hidden,
+            rows,
+            self.embedding.vocab_size(),
+            None::<&B::ScratchBuffer>,
+            true,
+            command_buffer,
+        )?;
+        let logits =
+            split_rows::<B>(&logits, rows, sizes.into_iter(), command_buffer).map_err(DecoderError::Backend)?;
+        Ok(outputs
+            .into_iter()
+            .zip(logits)
+            .map(|(output, logits)| DecoderEncodeOutput {
+                logits: Some(logits),
+                final_hidden: output.output,
+                hidden_features: output.hidden_features,
+            })
+            .collect())
     }
 
     pub fn has_ngram_embeddings(&self) -> bool {

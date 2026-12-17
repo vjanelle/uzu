@@ -11,6 +11,11 @@ pub mod reference;
 
 pub trait Buffer<B>: Any + Send + Sync + Unpin {
     fn size(&self) -> usize;
+
+    /// Backing storage in bytes. Sparse buffers can map less than their capacity.
+    fn allocated_bytes(&self) -> usize {
+        self.size()
+    }
 }
 
 pub trait GpuBuffer<B>: Buffer<B> {}

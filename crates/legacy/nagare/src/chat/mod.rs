@@ -133,6 +133,22 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    /// Estimate retained inference state without blocking a request that is still winding down.
+    pub fn try_cache_bytes(&self) -> Option<usize> {
+        match &*self.instance.try_lock().ok()? {
+            Instance::Token(session) => session.cache_bytes(),
+            Instance::Message(_) => None,
+        }
+    }
+
+    /// Inspect the history without copying it. Return `None` if the history is locked.
+    pub fn try_with_messages<R>(
+        &self,
+        inspect: impl FnOnce(&[ChatMessage]) -> R,
+    ) -> Option<R> {
+        self.messages.try_lock().ok().map(|messages| inspect(&messages))
+    }
+
     /// Count the rendered input without running inference or modifying the prefix cache.
     pub async fn count_input_tokens(
         &self,

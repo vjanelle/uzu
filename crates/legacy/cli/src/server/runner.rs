@@ -31,6 +31,7 @@ pub async fn run_server(
     port: u16,
     max_parallel: usize,
     queue_depth: usize,
+    prefix_cache_mib: usize,
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
@@ -174,9 +175,21 @@ pub async fn run_server(
         } else {
             None
         };
+        let supports_token_count = matches!(instance.kind(), ChatInstanceKind::Token(_));
+        let create = move || ChatSlot::new(instance.clone(), measure_energy);
+        let pool = if supports_token_count {
+            let budget = if prefix_cache {
+                prefix_cache_mib.checked_mul(1 << 20).context("--prefix-cache-mib is too large")?
+            } else {
+                0
+            };
+            Pool::with_cache(max_parallel, queue_depth, budget, ChatSlot::prepare_for_cache, create)?
+        } else {
+            Pool::new(max_parallel, queue_depth, create)?
+        };
         let state = ChatState {
-            supports_token_count: matches!(instance.kind(), ChatInstanceKind::Token(_)),
-            pool: Pool::new(max_parallel, queue_depth, move || ChatSlot::new(instance.clone(), measure_energy))?,
+            supports_token_count,
+            pool,
             thinking_support,
             prefix_cache,
         };
@@ -185,15 +198,26 @@ pub async fn run_server(
             .manage(reviewer)
             .manage(search_provider)
             .manage(state)
-            .mount("/", routes![handle_chat_completions, handle_models, dashboard::page, dashboard::metrics])
+            .mount(
+                "/",
+                routes![
+                    handle_chat_completions,
+                    handle_models,
+                    dashboard::page,
+                    dashboard::metrics,
+                    dashboard::approvals
+                ],
+            )
             .mount(
                 "/v1",
                 routes![handle_chat_completions, handle_models, anthropic::messages, anthropic::count_tokens],
             );
-        let prefix_cache_enabled = if prefix_cache {
-            "enabled"
+        let prefix_cache_enabled = if !prefix_cache {
+            "disabled".to_string()
+        } else if supports_token_count {
+            format!("enabled, {prefix_cache_mib} MiB for idle sessions")
         } else {
-            "disabled"
+            "enabled".to_string()
         };
         let details = format!(
             concat!(

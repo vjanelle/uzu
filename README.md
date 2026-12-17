@@ -95,14 +95,30 @@ The server starts waiting requests in arrival order. Set `--queue-depth 0` to di
 When both limits are full, the server returns HTTP 429 before it starts a response stream.
 Retry the request later. The dashboard and model list remain available.
 
-Token counts and web searches use the same slots. A chat request keeps its slot through permission checks.
+Token counts and web searches use the same active request limit. A chat request stays active through permission checks.
 Models without token counting support return HTTP 400 for a token count request.
 For queued counts, the server sends whitespace to detect disconnected clients.
 If the backend fails after HTTP 200, the JSON response contains an `error` field. Check for this field before using `input_tokens`.
-Slots share model weights. Each slot creates a separate conversation and token cache when needed.
-Chat permission checks use a separate context in each slot.
-Reduce `--max-parallel` if memory use is too high. Waiting requests also use memory for their input.
-The prefix cache applies only when a prompt extends the history in the assigned slot.
+Sessions share model weights. Each session has a separate conversation and token cache.
+Permission checks use a separate context. Waiting requests also use memory for their input.
+
+Use `--prefix-cache-mib` to set the memory budget for idle token sessions. The default is 8192 MiB.
+For example, `--max-parallel 5 --prefix-cache-mib 8192` lets five requests run while other conversations stay in memory.
+The server allocates memory as needed. The budget covers persistent model buffers and an estimate of token and image storage.
+It excludes active sessions, model weights, and other process memory. Set the budget to 0 or use `--no-prefix-cache` to disable reuse.
+
+The server selects the longest idle conversation that the new request extends. A Claude session ID must also match when present.
+A request never waits for a busy session. A different history starts a separate session, even with the same ID.
+When a session becomes idle, the server evicts the least recently used idle sessions until the new one fits.
+If the session alone exceeds the budget or its size is unknown, the server discards it and keeps the other sessions.
+
+On Metal, compatible chats can share feed-forward layers and the output projection in each decode pass.
+The engine groups up to 32 token rows, including speculative tokens. Each chat keeps its own attention cache and sampling state.
+For models that use speculative decoding and disk-based n-gram lookups, batching starts at three active decoders.
+With two decoders, each chat can process its own draft while the other reads data.
+The engine processes text prompts in chunks of up to 512 tokens. This lets other chats generate tokens between chunks.
+More active chats can increase total throughput and reduce the rate for each chat.
+
 These limits do not apply to dedicated decision servers.
 
 ### Live dashboard
@@ -111,19 +127,43 @@ Open [the dashboard](http://127.0.0.1:8000/dashboard) after you start the chat s
 If you change the host or port, use the dashboard URL from the server log.
 
 The dashboard updates once a second. Select a metric to see its history.
+**Server output** counts output tokens from both chat APIs over the last five seconds and divides the count by five.
+It includes tokens from interrupted replies. It excludes prompt tokens and separate tool reviews.
+**Decode per chat** and **Prefill speed** each show the average of the available rates from active chats.
+If no active chat reports a rate, that card averages up to 20 recent completed chats that reported it.
+Each card shows the source and sample count. Each chat has equal weight.
+The chart shows individual replies. Each decode rate excludes the first output token and the time before it.
 Use the arrow keys on the chart to inspect a request.
 The cache hit rate is the percentage of input tokens that the server reused for that request.
+**Recent requests** shows the idle session count, estimated memory use, budget, and eviction count.
+The count includes sessions that could not fit or whose size was unknown.
+
+| Cache status | Meaning |
+| --- | --- |
+| Hit | The model reused input tokens. |
+| No idle match | No idle session matched. The conversation can be new, busy, or already evicted. |
+| History changed | An idle session had the same Claude ID, but the request did not extend its history. |
+| History matched | The messages matched. The model has not reported a token count yet. |
+| Token mismatch | The messages matched, but the model could not reuse the token or image state. |
+| Off | Prefix caching is disabled. |
+
 The runtime panel shows peak memory and accepted tokens per decode pass when the model reports them.
 Add `--measure-energy` to the server command to collect energy readings on supported devices.
 
-The server keeps the last 120 completed chat requests and 120 permission checks in memory.
+**Server metrics** shows the last 120 completed chat requests and 120 permission checks.
 The counters and history reset when the server restarts.
 With `--permission-model`, each check shows the verdict and review time. Decision models also report a probability.
-The dashboard excludes prompts, replies, and tool arguments.
+Open [Auto-approvals](http://127.0.0.1:8000/dashboard#auto-approvals) to see every tool call the server approved since startup.
+Each row shows the tool category, request number, time, decision, additional checks, and review duration.
+Only final `not_flagged` verdicts appear here. An approval does not confirm that the client ran the tool.
+Select **Older** or **Newer** to browse the history. Select **Latest** to follow new approvals.
+
+The server keeps approval summaries in a temporary SQLite database and discards them on restart.
+The dashboard excludes prompts, replies, tool arguments, and custom tool names.
 
 If you set `MIRAI_SERVER_API_KEY`, enter the key in the dashboard.
 The page keeps the key in memory until you reload or close the tab.
-The static page is public. The server checks the key on `GET /dashboard/metrics` and all inference routes.
+The static page is public. The server checks the key on `GET /dashboard/metrics`, `GET /dashboard/approvals`, and all inference routes.
 
 ### Claude Code
 

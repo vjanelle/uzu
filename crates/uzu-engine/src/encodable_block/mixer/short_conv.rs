@@ -34,6 +34,10 @@ pub struct ShortConvState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for ShortConvState<B> {
+    fn cache_bytes(&self) -> usize {
+        self.conv_state.allocated_bytes()
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

@@ -19,4 +19,8 @@ impl<B: Backend> UzuChatTokenBackendInstanceState<B> {
     }
 }
 
-impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {}
+impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {
+    fn cache_bytes(&self) -> Option<usize> {
+        Some(self.value.lock().cache_bytes())
+    }
+}

@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt, stream};
 use shoji::{
     traits::{
         State,
@@ -30,7 +30,10 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{
+            LanguageModel,
+            stream::{LanguageModelInput, LanguageModelStream},
+        },
     },
 };
 
@@ -168,46 +171,53 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         options.sampling_method = sampling_method;
         options.grammar = grammar;
 
-        let mut model_input = Vec::<LanguageModelInput>::new();
         let images = match scale_images(&self.model, &input.images) {
             Ok(images) => images,
             Err(err) => return Box::pin(NoMetricsStream::new(error_to_stream_output(err))),
         };
-        if images.is_empty() {
-            model_input.push(LanguageModelInput::Tokens(&input.tokens));
-        } else {
-            let Some(pad_token_id) = self.image_pad_token_id else {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
-                    "input has images but the chat config has no image pad token",
-                ))));
-            };
-            let mut chunks = input.tokens.split(|&token| token == pad_token_id);
-            for image in &images {
+        if !images.is_empty() && self.image_pad_token_id.is_none() {
+            return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
+                "input has images but the chat config has no image pad token",
+            ))));
+        }
+        let inner = stream::once(async move {
+            let mut model_input = Vec::<LanguageModelInput>::new();
+            if images.is_empty() {
+                model_input.push(LanguageModelInput::Tokens(&input.tokens));
+            } else {
+                let pad_token_id = self.image_pad_token_id.unwrap();
+                let mut chunks = input.tokens.split(|&token| token == pad_token_id);
+                for image in &images {
+                    if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
+                        model_input.push(LanguageModelInput::Tokens(tokens));
+                    }
+                    model_input.push(LanguageModelInput::Image {
+                        image,
+                        pad_token_id,
+                    });
+                }
                 if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
                     model_input.push(LanguageModelInput::Tokens(tokens));
                 }
-                model_input.push(LanguageModelInput::Image {
-                    image,
-                    pad_token_id,
-                });
             }
-            if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
-                model_input.push(LanguageModelInput::Tokens(tokens));
-            }
-        }
 
-        let stream = match self.model.stream(&model_input, model_state, options) {
-            Ok(stream) => stream,
-            Err(err) => {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(stream_error_to_backend_error(err))));
-            },
-        };
-
-        let metrics = stream.metrics().clone();
-        let inner = stream::unfold(
-            (Some(stream), 0, cancel_token.child_token()),
-            move |(stream, mut tokens_generated, cancel_token)| async move {
-                let mut stream = stream?;
+            let stream = LanguageModelStream::new_scheduled(&self.model, &model_input, model_state, options, || {
+                cancel_token.is_cancelled()
+            })
+            .await;
+            (stream, cancel_token.child_token())
+        })
+        .flat_map(move |(stream, cancel_token)| {
+            stream::unfold((stream, 0, cancel_token), move |(stream, mut tokens_generated, cancel_token)| async move {
+                let mut stream = match stream {
+                    Ok(stream) => stream?,
+                    Err(error) => {
+                        return Some((
+                            (Err(stream_error_to_backend_error(error).into()), TokenStreamMetrics::default()),
+                            (Ok(None), tokens_generated, cancel_token),
+                        ));
+                    },
+                };
                 let (mut output, finished) = if cancel_token.is_cancelled() {
                     (None, true)
                 } else if token_limit.is_some_and(|token_limit| tokens_generated >= token_limit) {
@@ -235,14 +245,15 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                     }
                 }
                 let metrics = stream.metrics().clone();
-                output
-                    .map(|output| ((output, metrics), ((!finished).then_some(stream), tokens_generated, cancel_token)))
-            },
-        );
+                output.map(|output| {
+                    ((output, metrics), (Ok((!finished).then_some(stream)), tokens_generated, cancel_token))
+                })
+            })
+        });
 
         Box::pin(UzuChatTokenStream {
             inner: Box::pin(inner),
-            metrics,
+            metrics: TokenStreamMetrics::default(),
         })
     }
 

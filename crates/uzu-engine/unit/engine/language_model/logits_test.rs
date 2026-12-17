@@ -187,3 +187,140 @@ fn next_token_distributions_match_cpu_golden() {
         }
     });
 }
+
+/// Compare distinct lengths and prefixes, then reuse both caches on the next step.
+#[cfg(backend = "metal")]
+#[uzu_test]
+#[ignore]
+fn scheduled_decode_matches_isolated_logits() {
+    use crate::backends::metal::Metal;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    assert!(model.decoder.supports_decode_batch());
+    let context = &engine.context;
+    let mut states = (0..6).map(|_| model.decoder.create_empty_state(Some(1024), context).unwrap()).collect::<Vec<_>>();
+    // A second isolated run measures the model's own variation. Metal MoE
+    // reductions can choose different experts even for identical inputs.
+    let mut control = 0.0;
+    let mut batched = 0.0;
+    let mut count = 0;
+    for inputs in [
+        [&[10u32, 43, 66][..], &[887u32, 22][..]],
+        [&[13][..], &[876][..]],
+        [&[12, 13, 24, 35, 46, 57, 68, 79][..], &[88, 77, 66, 55, 44, 33, 22, 11][..]],
+        [&[31][..], &[876][..]],
+    ] {
+        let mut commands = context.create_command_buffer(None, None).unwrap();
+        let dims = inputs.map(|tokens| BatchTopology::flat(tokens.len() as u32));
+        let mut passes = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, state) in states.iter_mut().enumerate() {
+            let tokens = inputs[index % 2];
+            let dim = &dims[index % 2];
+            state.prepare(state.context_length(), dim.size()).unwrap();
+            model.decoder.prepare_ngram_rows(state, tokens, None).unwrap();
+            let ids = commands.allocate_constant_from_slice(tokens).unwrap();
+            let pass = model.decoder.begin(&ids, dim, Some((0..dim.size()).into()), &mut commands).unwrap();
+            if index < 4 {
+                outputs.push(model.decoder.finish(pass, dim, state, &mut commands).unwrap());
+            } else {
+                let pass = model.decoder.encode_batch_prefix(pass, dim, state, &mut commands).unwrap();
+                passes.push((pass, dim, state));
+            }
+        }
+        outputs.extend(model.decoder.finish_batch(passes, &mut commands).unwrap());
+        let mut readbacks = Vec::new();
+        for (index, (state, output)) in states.iter_mut().zip(outputs).enumerate() {
+            let dim = &dims[index % 2];
+            state.encode_accept(dim, &(0..dim.size()).collect::<Vec<_>>(), &mut commands).unwrap();
+            let size = size_for_shape(&[dim.size(), model.vocab_size as u32], DataType::BF16);
+            let mut readback = context.create_buffer_gpu(size).unwrap();
+            commands.encode_copy((&output.logits.unwrap()).subrange(..size), &mut readback);
+            readbacks.push(readback);
+        }
+        block_on(commands.end_encoding().submit().wait_until_completed()).unwrap();
+        for index in 0..2 {
+            let read = |i: usize| block_on(context.copyout::<bf16>(&readbacks[i])).unwrap();
+            let reference = read(index);
+            let repeat = read(index + 2);
+            let actual = read(index + 4);
+            let other = read(5 - index);
+            assert_eq!(reference.len(), actual.len());
+            for (row, expected) in reference.chunks(model.vocab_size).enumerate() {
+                let range = row * model.vocab_size..(row + 1) * model.vocab_size;
+                let divergence = kl_divergence(expected, &actual[range.clone()]);
+                let other_row = row % dims[1 - index].size() as usize;
+                let start = other_row * model.vocab_size;
+                let swapped = kl_divergence(expected, &other[start..start + model.vocab_size]);
+                assert!(divergence < swapped, "row {row} matched the other session");
+                control += kl_divergence(expected, &repeat[range]);
+                batched += divergence;
+                count += 1;
+            }
+        }
+    }
+    let (control, batched) = (control / count as f64, batched / count as f64);
+    println!("Mean KL divergence for repeated isolated runs {control:.5}, batched runs {batched:.5}");
+    assert!(batched <= control + MAX_KL_LIMIT);
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+#[ignore]
+fn scheduled_streams_share_passes_and_stop_prefill() {
+    use crate::{
+        backends::metal::Metal,
+        engine::language_model::stream::{LanguageModelInput, LanguageModelStream},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let mut state = model.create_empty_state(Some(2048), 42).unwrap();
+    let polls = AtomicUsize::new(0);
+    let stopped = runtime
+        .block_on(LanguageModelStream::new_scheduled(
+            &model,
+            &[LanguageModelInput::Tokens(&[12; 1025])],
+            &mut state,
+            model.default_stream_options(),
+            || polls.fetch_add(1, Ordering::Relaxed) > 0,
+        ))
+        .unwrap()
+        .is_none();
+    assert!(stopped && (1..=512).contains(&state.tokens().len()));
+
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            let (model, runtime, start) = (&model, &runtime, &start);
+            scope.spawn(move || {
+                let mut state = model.create_empty_state(Some(2048), id).unwrap();
+                let prompt = vec![100 + id; id as usize + 4];
+                let mut stream = runtime
+                    .block_on(LanguageModelStream::new_scheduled(
+                        model,
+                        &[LanguageModelInput::Tokens(&prompt)],
+                        &mut state,
+                        model.default_stream_options(),
+                        || false,
+                    ))
+                    .unwrap()
+                    .unwrap();
+                start.wait();
+                for _ in 0..64 {
+                    assert!(runtime.block_on(stream.generate()).unwrap().is_some());
+                }
+                runtime.block_on(stream.close()).unwrap();
+                drop(stream);
+                assert!(state.tokens().starts_with(&prompt));
+                assert_eq!(state.tokens().len(), prompt.len() + 64);
+            });
+        }
+    });
+    let shared = model.batcher.shared_passes.load(Ordering::Relaxed);
+    println!("{shared} multi-session GPU passes");
+    assert!(shared > 0);
+}

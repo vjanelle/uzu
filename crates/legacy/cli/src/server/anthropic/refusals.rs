@@ -94,10 +94,6 @@ impl RefusalDb {
         let mut bytes = request_json.as_ref().map_or(0, String::len);
         for refusal in refusals {
             let call = refusal.call;
-            let tool = match call["name"].as_str() {
-                Some(name @ ("Bash" | "Write" | "Edit" | "Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch")) => name,
-                _ => "other",
-            };
             let input_bytes = call["input"].to_string().len() as i64;
             let payload = request_json.as_ref().map(|_| {
                 let call = call.to_string();
@@ -105,7 +101,7 @@ impl RefusalDb {
                 bytes += call.len() + verdict.len() + refusal.d3_state.as_ref().map_or(0, String::len);
                 (call, refusal.d3_state, verdict)
             });
-            rows.push((refusal.review, refusal.error, tool.to_owned(), input_bytes, payload));
+            rows.push((refusal.review, refusal.error, input_bytes, payload));
         }
         let db = Arc::clone(&self.0);
         let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
@@ -120,7 +116,7 @@ impl RefusalDb {
             } else {
                 None
             };
-            for (review, error, tool, input_bytes, payload) in rows {
+            for (review, error, input_bytes, payload) in rows {
                 let (status, safe, detail) = match review.momonga {
                     GuardCheck::Disabled => ("disabled", None, None),
                     GuardCheck::Scored(score) => ("scored", Some(score), None),
@@ -138,7 +134,7 @@ impl RefusalDb {
                     params![
                         review.at as i64,
                         review.request as i64,
-                        tool,
+                        review.tool,
                         review.outcome,
                         review.reason,
                         review.score,

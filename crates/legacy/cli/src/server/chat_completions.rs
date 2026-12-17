@@ -783,6 +783,13 @@ fn messages_have_prefix(
         })
 }
 
+pub(super) fn extends_history(
+    messages: &[ChatMessage],
+    history: &[ChatMessage],
+) -> bool {
+    !history.is_empty() && messages.len() > history.len() && messages_have_prefix(messages, history)
+}
+
 /// Returns only the messages the session has not seen yet when the request
 /// extends the session's current history; otherwise resets the session and
 /// returns the full list. Retaining the session history also retains assistant
@@ -796,22 +803,12 @@ pub(super) async fn prepare_input(
 ) -> Result<Vec<ChatMessage>, uzu::session::chat::ChatSessionError> {
     if prefix_cache {
         let current = session.messages().await;
-        if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
+        if extends_history(&messages, &current) {
             return Ok(messages.split_off(current.len()));
         }
     }
     session.reset().await?;
     Ok(messages)
-}
-
-pub(super) async fn prepare_chat(
-    slot: &ChatSlot,
-    messages: Vec<ChatMessage>,
-    prefix_cache: bool,
-) -> Result<(&ChatSession, Vec<ChatMessage>), ChatSessionError> {
-    let session = slot.session().await?;
-    let input = prepare_input(session, messages, prefix_cache).await?;
-    Ok((session, input))
 }
 
 fn send_response(
@@ -841,16 +838,17 @@ async fn run_blocking(
     sender: mpsc::UnboundedSender<Vec<u8>>,
     mut log: RequestLog,
 ) {
-    let slot = tokio::select! {
+    let (slot, cache) = tokio::select! {
         biased;
         () = sender.closed() => {
             log.fail("client disconnected");
             return;
         },
-        slot = reservation => slot,
+        admission = reservation => admission.chat(&messages, None, prefix_cache),
     };
+    log.turn.cache = Some(cache);
     log.turn.activate();
-    let (session, input) = match prepare_chat(&slot, messages, prefix_cache).await {
+    let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -964,17 +962,18 @@ async fn run_stream(
     sender: mpsc::UnboundedSender<Event>,
     mut log: RequestLog,
 ) {
-    let slot = tokio::select! {
+    let (slot, cache) = tokio::select! {
         biased;
         () = sender.closed() => {
             log.fail("client disconnected");
             return;
         },
-        slot = reservation => slot,
+        admission = reservation => admission.chat(&messages, None, prefix_cache),
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
+    log.turn.cache = Some(cache);
     log.turn.activate();
-    let (session, input) = match prepare_chat(&slot, messages, prefix_cache).await {
+    let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -1325,7 +1324,7 @@ pub async fn handle_chat_completions(
         },
     };
 
-    let Some(reservation) = chat.pool.reserve() else {
+    let Some(reservation) = chat.pool.admit() else {
         let status = Status::TooManyRequests;
         return ChatCompletionResult::Error(status::Custom(
             status,

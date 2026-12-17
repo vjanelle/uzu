@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
+        Backend, Buffer, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -59,6 +59,10 @@ pub struct DeltaNetState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
+    fn cache_bytes(&self) -> usize {
+        self.conv_state.allocated_bytes() + self.ssm_state.allocated_bytes()
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

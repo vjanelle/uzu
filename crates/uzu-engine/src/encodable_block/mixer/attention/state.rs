@@ -208,6 +208,15 @@ impl<B: Backend> AttentionState<B> {
 }
 
 impl<B: Backend> MixerState<B> for AttentionState<B> {
+    fn cache_bytes(&self) -> usize {
+        let kv = &self.kv;
+        kv.k_codes.allocated_bytes()
+            + kv.v_codes.allocated_bytes()
+            + kv.k_scales.allocated_bytes()
+            + kv.v_scales.allocated_bytes()
+            + self.indexer.as_ref().map_or(0, IndexerCache::cache_bytes)
+    }
+
     fn prepare(
         &mut self,
         context_length: u32,

@@ -20,6 +20,7 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         "file_path":"/CANARY_path","content":"CANARY_file","api_key":"CANARY_key"
     }});
     let review = turn.review(
+        "Write",
         "flagged",
         "momonga_flagged",
         Some(0.9047),
@@ -29,6 +30,7 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         Duration::ZERO,
     );
     let skipped = turn.review(
+        "CANARY_tool",
         "unavailable",
         "d3_busy",
         None,
@@ -45,6 +47,7 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
     let command = "echo CANARY_command";
     let summary = bash::analyze(command).unwrap().summary;
     let bash = turn.review(
+        "Bash",
         "flagged",
         "yannelli_needs_review",
         Some(0.999),
@@ -130,6 +133,7 @@ async fn migration_preserves_history_and_groups_calls_without_losing_fields() {
         .iter()
         .map(|call| Refusal {
             review: turn.review(
+                "Write",
                 "flagged",
                 "d3_uncertain",
                 Some(0.95),
