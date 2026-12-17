@@ -13,6 +13,7 @@ use crate::{
             attention::{Attention, indexer::IndexerCache},
         },
     },
+    utils::maybe_mut::MaybeMut,
 };
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
@@ -127,6 +128,62 @@ pub struct AttentionState<B: Backend> {
 }
 
 impl<B: Backend> AttentionState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        count: u32,
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{
+            check, field, invalid,
+            tiles::{Plane, live_ranges},
+            transfer::transfer_error,
+        };
+
+        // For text the RoPE position advances once per accepted token, even
+        // across draft rows skipped outside the final ring window.
+        let cache = KVCacheState::new(count, state.cache.ring_capacity);
+        let layout = state.kv.layout;
+        let rows = cache.prefix_len();
+        let indexed = state.indexer.is_some();
+        let offset = cache.ring_params().map_or(0, |ring| ring.ring_offset);
+        snapshot.section(
+            b"ATTN",
+            &[
+                count.into(),
+                cache.rope_position().into(),
+                cache.ring_capacity.unwrap_or(0).into(),
+                rows.into(),
+                offset.into(),
+                layout.head_dim.into(),
+                layout.num_kv_heads.into(),
+                layout.key_alignment.into(),
+                layout.backend_opaque_layout.into(),
+                indexed as u64,
+            ],
+        )?;
+        let keys = live_ranges(layout, rows, Plane::Key)?;
+        let values = live_ranges(layout, rows, Plane::Value)?;
+        let scales = live_ranges(layout, rows, Plane::Scale)?;
+        if let MaybeMut::Mut(s) = &mut state {
+            s.prepare(count, 0).map_err(transfer_error)?;
+            s.cache = cache;
+        }
+        check(state.cache.context_length() == count && state.cache.rope_position() == count)?;
+        snapshot.kv(b"KEYS", field!(state, kv.k_codes), &keys)?;
+        snapshot.kv(b"VALS", field!(state, kv.v_codes), &values)?;
+        snapshot.kv(b"KSCL", field!(state, kv.k_scales), &scales)?;
+        snapshot.kv(b"VSCL", field!(state, kv.v_scales), &scales)?;
+        if indexed {
+            check(cache.ring_capacity.is_none())?;
+            let indexer = match &mut state {
+                MaybeMut::Const(s) => MaybeMut::Const(s.indexer.as_ref().ok_or_else(invalid)?),
+                MaybeMut::Mut(s) => MaybeMut::Mut(s.indexer.as_mut().ok_or_else(invalid)?),
+            };
+            IndexerCache::snapshot(indexer, snapshot, count)?;
+        }
+        Ok(())
+    }
+
     pub fn cache(&self) -> KVCacheState {
         self.cache
     }

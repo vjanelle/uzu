@@ -53,6 +53,30 @@ impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {
     }
 }
 
+pub(crate) fn snapshot<B: Backend>(
+    state: MaybeMut<'_, Box<dyn MixerState<B>>>,
+    snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+    count: u32,
+) -> std::io::Result<()> {
+    use self::{attention::AttentionState, delta_net::DeltaNetState, short_conv::ShortConvState};
+    use crate::engine::language_model::snapshot::invalid;
+
+    let state = match state {
+        MaybeMut::Const(s) => MaybeMut::Const(s.as_ref()),
+        MaybeMut::Mut(s) => MaybeMut::Mut(s.as_mut()),
+    };
+    let kind = &*state as &dyn Any;
+    if kind.is::<AttentionState<B>>() {
+        AttentionState::snapshot(state.downcast().ok_or_else(invalid)?, snapshot, count)
+    } else if kind.is::<DeltaNetState<B>>() {
+        DeltaNetState::snapshot(state.downcast().ok_or_else(invalid)?, snapshot, count)
+    } else if kind.is::<ShortConvState<B>>() {
+        ShortConvState::snapshot(state.downcast().ok_or_else(invalid)?, snapshot, count)
+    } else {
+        Err(invalid())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum MixerEncodeError<B: Backend> {
     #[error("Backend error: {0}")]

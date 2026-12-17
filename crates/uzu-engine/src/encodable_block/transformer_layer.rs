@@ -99,6 +99,23 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        tokens: &[u64],
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::field;
+
+        snapshot.section(b"STRM", &[state.prologue.len() as u64, state.epilogue.len() as u64])?;
+        for i in 0..state.prologue.len() {
+            StreamOpState::snapshot(field!(state, prologue[i]), snapshot, tokens)?;
+        }
+        for i in 0..state.epilogue.len() {
+            StreamOpState::snapshot(field!(state, epilogue[i]), snapshot, tokens)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.prologue
             .iter()

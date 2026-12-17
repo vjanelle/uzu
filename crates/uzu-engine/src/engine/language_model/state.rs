@@ -7,7 +7,18 @@ use crate::{
     engine::language_model::LanguageModel,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Acceptance {
+    Fresh,
+    Pending,
+    Closed,
+}
+
 pub struct LanguageModelState<B: Backend> {
+    pub(super) acceptance: Acceptance,
+    // Each loaded model owns a distinct tokenizer. Reject a live state from
+    // another model before issuing a transfer on this model's device.
+    pub(super) owner: std::sync::Weak<tokenizers::Tokenizer>,
     pub(super) tokens: Vec<u64>,
     pub(super) prng: PRng,
     pub(super) transformer_state: TransformerState<B>,
@@ -84,6 +95,8 @@ impl<B: Backend> LanguageModel<B> {
             .map_err(LanguageModelCreateEmptyStateError::Backend)?;
 
         Ok(LanguageModelState {
+            acceptance: Acceptance::Fresh,
+            owner: std::sync::Arc::downgrade(&self.tokenizer),
             tokens,
             prng,
             transformer_state,

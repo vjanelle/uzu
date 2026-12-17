@@ -28,7 +28,7 @@ use crate::{
         LanguageModel,
         batch::{Completion, Dispatch, Registration},
         grammar::Grammar,
-        state::LanguageModelState,
+        state::{Acceptance, LanguageModelState},
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
     speculators::dflash_tfm::TreeDraft,
@@ -282,6 +282,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
+        model_state.acceptance = Acceptance::Pending;
         let allocation_pool = model.engine.context.create_allocation_pool();
 
         let context_ring = if let Some(suffix_repetition_length) = options.sampling_method.suffix_repetition_length() {
@@ -1376,6 +1377,9 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         // Drop can run this synchronously. Never join another stream here.
         self.submitter.registration.take();
+        if self.closed() {
+            return Ok(());
+        }
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
@@ -1419,6 +1423,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             self.submitter.resolve_take(job).await?;
         }
 
+        self.submitter.model_state.acceptance = Acceptance::Closed;
         Ok(())
     }
 }

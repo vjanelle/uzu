@@ -115,7 +115,7 @@ fn log_probabilities(logits: &[bf16]) -> Vec<f64> {
 }
 
 /// KL(golden || logits) of one position, in nats.
-fn kl_divergence(
+pub(super) fn kl_divergence(
     golden: &[bf16],
     logits: &[bf16],
 ) -> f64 {

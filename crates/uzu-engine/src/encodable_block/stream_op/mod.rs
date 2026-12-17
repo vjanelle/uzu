@@ -17,6 +17,7 @@ use crate::{
         },
     },
     safetensors::{ParameterLoaderError, ParameterTree},
+    utils::maybe_mut::MaybeMut,
 };
 
 pub mod ngram_injection;
@@ -60,6 +61,19 @@ pub enum StreamOpState<B: Backend> {
 }
 
 impl<B: Backend> StreamOpState<B> {
+    pub(crate) fn snapshot(
+        state: MaybeMut<'_, Option<Self>>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        tokens: &[u64],
+    ) -> std::io::Result<()> {
+        let ngram = match state {
+            MaybeMut::Const(Some(Self::NGramInjection(s))) => MaybeMut::Const(s),
+            MaybeMut::Mut(Some(Self::NGramInjection(s))) => MaybeMut::Mut(s),
+            MaybeMut::Const(None) | MaybeMut::Mut(None) => return snapshot.section(b"NONE", &[]),
+        };
+        NGramInjectionState::snapshot(ngram, snapshot, tokens)
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

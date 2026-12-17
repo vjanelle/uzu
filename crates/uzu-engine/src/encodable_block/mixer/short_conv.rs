@@ -29,8 +29,27 @@ enum ShortConvStateSuffixStatus<B: Backend> {
 
 pub struct ShortConvState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
+    taps: u32,
     suffix_state: Option<ShortConvStateSuffixStatus<B>>,
     is_empty: bool,
+}
+
+impl<B: Backend> ShortConvState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        count: u32,
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field};
+
+        check(state.suffix_state.is_none())?;
+        snapshot.section(b"SHRT", &[state.taps.into(), count.min(state.taps).into()])?;
+        if let MaybeMut::Mut(s) = &mut state {
+            s.is_empty = false;
+        }
+        check(!state.is_empty)?;
+        snapshot.full(b"CONV", field!(state, conv_state))
+    }
 }
 
 impl<B: Backend> MixerState<B> for ShortConvState<B> {
@@ -298,6 +317,7 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
 
         Ok(Box::new(ShortConvState {
             conv_state,
+            taps: self.kernel_size - 1,
             suffix_state: None,
             is_empty: true,
         }))

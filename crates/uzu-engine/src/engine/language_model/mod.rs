@@ -22,6 +22,7 @@ pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde
 
 mod batch;
 pub mod grammar;
+pub(crate) mod snapshot;
 pub mod state;
 pub mod stream;
 

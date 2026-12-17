@@ -58,6 +58,30 @@ pub struct DeltaNetState<B: Backend> {
     is_empty: bool,
 }
 
+impl<B: Backend> DeltaNetState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        count: u32,
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field};
+
+        check(state.suffix_status.is_none())?;
+        snapshot.section(
+            b"DLTA",
+            &[state.conv_dim.into(), state.total_proj_dim.into(), count.min(CONV_STATE_TAPS).into()],
+        )?;
+        // The first encode zeroes all taps. Every tap, including initial zeros,
+        // is an input to the next recurrent update.
+        if let MaybeMut::Mut(s) = &mut state {
+            s.is_empty = false;
+        }
+        check(!state.is_empty)?;
+        snapshot.full(b"CONV", field!(state, conv_state))?;
+        snapshot.full(b"SSM ", field!(state, ssm_state))
+    }
+}
+
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
     fn cache_bytes(&self) -> usize {
         self.conv_state.allocated_bytes() + self.ssm_state.allocated_bytes()

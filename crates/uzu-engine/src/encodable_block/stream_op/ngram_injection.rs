@@ -31,7 +31,7 @@ use crate::{
         stream_op::{StreamOpEncodeError, StreamOpNewError},
     },
     safetensors::ParameterTree,
-    utils::size_for_shape::size_for_shape,
+    utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
 // TODO(arch): this is essentially ctrl+c ctrl+v `ShortConvStateSuffixStatus`.
@@ -49,6 +49,7 @@ pub struct NGramInjectionState<B: Backend> {
     /// Up to the last `ngram_size - 1` accepted token ids, most recent last.
     history: Vec<u32>,
     history_length: usize,
+    taps: u32,
     /// Token ids of the batch whose rows were filled and not yet accepted.
     pending_tokens: Vec<u32>,
     /// Rows that arrived before `encode`, until encoded.
@@ -62,6 +63,38 @@ pub struct NGramInjectionState<B: Backend> {
 }
 
 impl<B: Backend> NGramInjectionState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        tokens: &[u64],
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field};
+
+        check(
+            state.pending_tokens.is_empty()
+                && state.pending_rows.is_none()
+                && state.row_buffers.is_empty()
+                && state.suffix_status.is_none(),
+        )?;
+        let history = &tokens[tokens.len().saturating_sub(state.history_length)..];
+        snapshot.section(
+            b"NGRM",
+            &[
+                state.history_length as u64,
+                history.len() as u64,
+                state.taps.into(),
+                state.taps.min(tokens.len() as u32).into(),
+            ],
+        )?;
+        // The accepted token section already contains exactly this suffix.
+        if let MaybeMut::Mut(s) = &mut state {
+            s.history.extend(history.iter().map(|&token| token as u32));
+            s.is_empty = false;
+        }
+        check(!state.is_empty && state.history.iter().copied().map(u64::from).eq(history.iter().copied()))?;
+        snapshot.full(b"CONV", field!(state, conv_state))
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.conv_state.allocated_bytes() + self.pending_conv_state.allocated_bytes()
     }
@@ -391,6 +424,7 @@ impl<B: Backend> NGramInjection<B> {
         Ok(NGramInjectionState {
             history: Vec::new(),
             history_length: self.hash_config.ngram_size as usize - 1,
+            taps: self.conv_kernel_size - 1,
             pending_tokens: Vec::new(),
             pending_rows: None,
             row_buffers: Vec::new(),

@@ -336,6 +336,29 @@ pub(super) fn split_rows<B: Backend>(
 }
 
 impl<B: Backend> TransformerState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        tokens: &[u64],
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field};
+
+        let count = tokens.len() as u32;
+        check(!state.states.is_empty() && !state.stream_ops.is_empty())?;
+        snapshot.section(b"TRFM", &[count.into(), state.states.len() as u64, state.stream_ops.len() as u64])?;
+        for index in 0..state.states.len() {
+            snapshot.section(b"MIXR", &[index as u64])?;
+            crate::encodable_block::mixer::snapshot(field!(state, states[index]), snapshot, count)?;
+        }
+        for index in 0..state.stream_ops.len() {
+            StreamOpStates::snapshot(field!(state, stream_ops[index]), snapshot, tokens)?;
+        }
+        if let MaybeMut::Mut(s) = &mut state {
+            s.context_length = count;
+        }
+        check(state.context_length == count)
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.states.iter().map(|state| state.cache_bytes()).sum::<usize>()
             + self.stream_ops.iter().map(StreamOpStates::cache_bytes).sum::<usize>()

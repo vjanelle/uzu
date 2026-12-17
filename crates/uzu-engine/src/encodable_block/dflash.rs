@@ -39,6 +39,26 @@ pub struct DFlashState<B: Backend> {
 }
 
 impl<B: Backend> DFlashState<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        count: u32,
+        capacity: u32,
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field};
+
+        check(capacity == state.context_capacity && !state.layer_states.is_empty())?;
+        snapshot.section(b"DFLS", &[count.into(), capacity.into(), state.layer_states.len() as u64])?;
+        for index in 0..state.layer_states.len() {
+            snapshot.section(b"DRFT", &[index as u64])?;
+            crate::encodable_block::mixer::snapshot(field!(state, layer_states[index]), snapshot, count)?;
+        }
+        if let MaybeMut::Mut(s) = &mut state {
+            s.context_length = count;
+        }
+        check(state.context_length == count)
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.layer_states.iter().map(|state| state.cache_bytes()).sum()
     }

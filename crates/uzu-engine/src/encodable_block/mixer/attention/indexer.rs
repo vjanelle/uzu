@@ -20,6 +20,7 @@ use crate::{
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, AttentionNewError, KVCacheState, rope::RoPE},
     },
     safetensors::ParameterTree,
+    utils::maybe_mut::MaybeMut,
 };
 
 pub struct Indexer<B: Backend> {
@@ -208,6 +209,8 @@ impl<B: Backend> Indexer<B> {
 }
 
 pub struct IndexerCache<B: Backend> {
+    head_dim: u32,
+    compression_ratio: u32,
     unpooled_keys: B::GlobalGpuBuffer,
     block_codes: B::GlobalGpuBuffer,
     block_scales: B::GlobalGpuBuffer,
@@ -216,6 +219,47 @@ pub struct IndexerCache<B: Backend> {
 }
 
 impl<B: Backend> IndexerCache<B> {
+    pub(crate) fn snapshot(
+        mut state: MaybeMut<'_, Self>,
+        snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
+        count: u32,
+    ) -> std::io::Result<()> {
+        use crate::engine::language_model::snapshot::{check, field, invalid};
+
+        check(state.head_dim == 128 && state.compression_ratio == 4)?;
+        let blocks = count / state.compression_ratio;
+        let tail = count % state.compression_ratio;
+        let dim = state.head_dim as usize;
+        let coordinates = state.unpooled_rope_coordinates.is_some();
+        snapshot.section(
+            b"INDX",
+            &[
+                state.head_dim.into(),
+                state.compression_ratio.into(),
+                ATTENTION_SUFFIX_CAPACITY.into(),
+                blocks.into(),
+                tail.into(),
+                coordinates as u64,
+            ],
+        )?;
+
+        // indexer_cache_update.metal writes accepted pooled rows after the
+        // draft region, but packs the unpooled tail at row zero.
+        let start = ATTENTION_SUFFIX_CAPACITY as usize;
+        let end = start + blocks as usize;
+        snapshot.ranges(b"ICOD", field!(state, block_codes), &[start * dim..end * dim])?;
+        snapshot.ranges(b"ISCL", field!(state, block_scales), &[start * 2..end * 2])?;
+        snapshot.ranges(b"ITAI", field!(state, unpooled_keys), &[0..tail as usize * dim * 2])?;
+        if coordinates {
+            let buffer = match &mut state {
+                MaybeMut::Const(s) => MaybeMut::Const(s.unpooled_rope_coordinates.as_ref().ok_or_else(invalid)?),
+                MaybeMut::Mut(s) => MaybeMut::Mut(s.unpooled_rope_coordinates.as_mut().ok_or_else(invalid)?),
+            };
+            snapshot.ranges(b"IROP", buffer, &[0..tail as usize * 3 * size_of::<u32>()])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.unpooled_keys.allocated_bytes()
             + self.block_codes.allocated_bytes()
@@ -234,6 +278,8 @@ impl<B: Backend> IndexerCache<B> {
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
         let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
         Ok(Self {
+            head_dim: config.head_dim,
+            compression_ratio: config.compression_ratio,
             unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
             block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
             block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
