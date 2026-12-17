@@ -179,6 +179,21 @@ impl DiskStore {
         limit: u64,
         key: impl FnOnce(bool) -> io::Result<Id>,
     ) -> io::Result<Self> {
+        Self::open_with_free(
+            root,
+            limit,
+            key,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(super) fn open_with_free(
+        root: &Path,
+        limit: u64,
+        key: impl FnOnce(bool) -> io::Result<Id>,
+        #[cfg(test)] free: Option<u64>,
+    ) -> io::Result<Self> {
         if limit == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -195,7 +210,14 @@ impl DiskStore {
             let meta = file.metadata()?;
             index.stats.bytes = index.stats.bytes.checked_add(meta.len()).ok_or(io::ErrorKind::InvalidData)?;
             index.stats.entries += 1;
-            match Reader::open(file, &encryption, id, |_, _| {}) {
+            match Reader::open(file, &encryption, id, |file, _| {
+                // Only the authenticated length can establish truncation or trailing bytes.
+                if dir.remove_corrupt(id, file).is_ok() {
+                    index.stats.bytes -= meta.len();
+                    index.stats.entries -= 1;
+                    index.stats.evictions += 1;
+                }
+            }) {
                 Ok(reader) => index.insert(id, reader.header, meta.len(), meta.modified()?),
                 Err(e) => match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => (),
@@ -216,7 +238,7 @@ impl DiskStore {
             lookup,
             writer: Mutex::new(false),
             #[cfg(test)]
-            free: None,
+            free,
         };
         store.reserve(0)?;
         Ok(store)
@@ -245,19 +267,6 @@ impl DiskStore {
         self.shared.index.lock().unwrap().pending.clone()
     }
 
-    pub(super) fn ambiguous(
-        &self,
-        key: HistoryKey,
-    ) -> bool {
-        let index = self.shared.index.lock().unwrap();
-        index.pending.iter().copied().chain(index.entries.values().map(|e| HistoryKey::from(e.header))).any(|other| {
-            other.namespace == key.namespace
-                && other.message_count == key.message_count
-                && other.visible == key.visible
-                && other.complete != key.complete
-        })
-    }
-
     // Includes busy entries for ambiguity checks. Does no file I/O.
     pub fn headers(&self) -> Vec<(Id, Header)> {
         self.shared.index.lock().unwrap().entries.iter().map(|(&id, entry)| (id, entry.header)).collect()
@@ -278,9 +287,10 @@ impl DiskStore {
         &self,
         bytes: u64,
     ) -> io::Result<()> {
+        #[cfg(not(test))]
         let free = self.shared.dir.available()?;
         #[cfg(test)]
-        let free = self.free.unwrap_or(free);
+        let free = self.free.map_or_else(|| self.shared.dir.available(), Ok)?;
         if free.checked_sub(bytes).is_none_or(|remaining| remaining < FREE_FLOOR) {
             return Err(io::ErrorKind::StorageFull.into());
         }
@@ -330,47 +340,80 @@ impl DiskStore {
         Ok(())
     }
 
+    // Hold the pool lock through this in-memory claim. An idle branch cannot
+    // appear or move to the pending list between the two index checks.
+    pub(super) fn claim(
+        &self,
+        id: Id,
+    ) -> Option<Claim> {
+        let mut index = self.shared.index.lock().unwrap();
+        let entry = index.entries.get(&id)?;
+        let header = entry.header;
+        let key = HistoryKey::from(header);
+        if index.reader.is_some()
+            || entry.evicting
+            || index.pending.iter().any(|&other| key.conflicts(other))
+            || index.entries.values().any(|other| key.conflicts(other.header.into()))
+        {
+            return None;
+        }
+        index.reader = Some(id);
+        Some(Claim {
+            shared: self.shared.clone(),
+            id,
+            header,
+        })
+    }
+
+    #[cfg(test)]
     pub fn try_pin(
         &self,
         id: Id,
     ) -> Option<PinnedRecord> {
-        let header = {
-            let mut index = self.shared.index.lock().unwrap();
-            let entry = index.entries.get(&id)?;
-            if index.reader.is_some() || entry.evicting {
-                return None;
-            }
-            let header = entry.header;
-            index.reader = Some(id);
-            header
-        };
-        let claim = Claim {
-            shared: self.shared.clone(),
-            id,
-        };
-        let file = self.shared.dir.read(id).ok()?;
-        let reader = Reader::open(file, &self.encryption, id, |file, actual| {
-            if actual == header {
-                claim.invalidate(file);
-            }
-        })
-        .ok()?;
-        if reader.header != header {
-            return None;
-        }
-        Some(PinnedRecord {
-            reader,
-            claim,
-        })
+        self.claim(id)?.open(self)
     }
 }
 
-struct Claim {
+pub(super) struct Claim {
     shared: Arc<Shared>,
     id: Id,
+    header: Header,
 }
 
 impl Claim {
+    // Open the file only after releasing both index locks.
+    pub(super) fn open(
+        self,
+        store: &DiskStore,
+    ) -> Option<PinnedRecord> {
+        let file = self.shared.dir.read(self.id).ok()?;
+        let reader = Reader::open(file, &store.encryption, self.id, |file, actual| {
+            if actual == self.header {
+                self.invalidate(file);
+            }
+        });
+        match reader {
+            Ok(reader) if reader.header == self.header => Some(PinnedRecord {
+                reader,
+                claim: self,
+            }),
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                None
+            },
+            _ => {
+                // Keep the file and its charge when the header cannot authenticate.
+                // Do not use the stale header for matching or duplicate detection.
+                self.shared.index.lock().unwrap().entries.remove(&self.id);
+                None
+            },
+        }
+    }
+
     fn invalidate(
         &self,
         file: &File,

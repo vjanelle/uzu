@@ -262,6 +262,19 @@ impl ChatSession {
         f(session, &mut history)
     }
 
+    /// Inspect accepted IDs and both seeds without copying model buffers.
+    /// The session can be a completed RAM turn or a private restore.
+    pub fn snapshot_identity<R>(
+        &self,
+        inspect: impl FnOnce(&[super::Token], (u64, u64)) -> R,
+    ) -> io::Result<R> {
+        self.with_idle(|session, _| {
+            let tokens = &session.encoding.state().tokens;
+            check(session.state.snapshot_tokens_match(tokens))?;
+            Ok(inspect(tokens, session.state.snapshot_seeds().ok_or_else(invalid)?))
+        })
+    }
+
     /// Return the exact snapshot size. Call on a blocking worker with one idle owner.
     pub fn snapshot_len(&self) -> io::Result<u64> {
         self.with_idle(|session, history| Ok(session.lengths(history)?.1))

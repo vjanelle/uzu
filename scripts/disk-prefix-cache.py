@@ -347,6 +347,15 @@ def measure_overlap(client, load, *, writer):
     return load.result()
 
 
+def record_manifest(home):
+    records = Path(home, ".cache/uzu/prefix-cache").glob("*.uzu")
+    manifest = {}
+    for record in records:
+        info = record.stat()
+        manifest[record.name] = (info.st_size, info.st_mtime_ns)
+    return manifest
+
+
 def check_files(home):
     for record in Path(home, ".cache/uzu/prefix-cache").glob("*.uzu"):
         with record.open("rb") as file:
@@ -430,11 +439,9 @@ def run(binary, model, home):
             "Reduced budget did not evict old records",
         )
         # With no requests, a clean stop must leave the remaining records intact.
-        remaining = reduced["bytes"]
-    check(
-        sum(p.stat().st_size for p in Path(home, ".cache/uzu/prefix-cache").glob("*.uzu")) == remaining,
-        "Idle restart changed disk usage",
-    )
+        remaining = record_manifest(home)
+        check(sum(size for size, _ in remaining.values()) == reduced["bytes"], "Disk usage mismatch")
+    check(record_manifest(home) == remaining, "Idle shutdown changed cache files")
     with serve(0, 0) as client:
         client.chat([user("Reply with only: Yes.")], "fresh")
         for _ in range(REPEATS):
@@ -446,6 +453,7 @@ def run(binary, model, home):
             "Token totals differ",
         )
         if row["cache_source"] != "fresh":
+            check(row["cached"] >= 84_000, "Expected at least 84k cached tokens")
             check(row["cached"] == rows[0][1]["cached"], "Cached token counts differ")
     medians = {}
     for source in ("fresh", "ram", "disk"):

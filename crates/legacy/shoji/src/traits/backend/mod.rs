@@ -106,6 +106,11 @@ pub trait State: Send + Sync + Any + 'static {
         None
     }
 
+    /// Return the backend seed and the effective seed for the accepted turn.
+    fn snapshot_seeds(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Compare all accepted token IDs, including the final stop token.
     fn snapshot_tokens_match(
         &self,

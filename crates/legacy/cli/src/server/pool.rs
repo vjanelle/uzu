@@ -223,6 +223,14 @@ impl<T> Admission<T> {
 }
 
 impl<T> Lease<T> {
+    // Inspect fixed-size keys only. Do not perform I/O while the pool is locked.
+    pub fn with_idle<R>(
+        &self,
+        inspect: impl FnOnce(&[(T, usize)]) -> R,
+    ) -> R {
+        inspect(&self.admission.pool.slots.lock().unwrap().idle)
+    }
+
     pub fn hold(&self) -> Arc<Admission<T>> {
         self.admission.clone()
     }
@@ -286,4 +294,4 @@ impl<T> Drop for Lease<T> {
 
 #[cfg(test)]
 #[path = "../../unit/server/pool_test.rs"]
-mod tests;
+pub(super) mod tests;

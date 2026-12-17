@@ -244,10 +244,47 @@ fn disk_cache_lru() {
 }
 
 #[test]
+fn disk_cache_truncated_before_startup_releases_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let file = path(&root, put(&store, 1));
+    let size = store.stats().bytes;
+    drop(store);
+    File::options().write(true).open(&file).unwrap().set_len(size - 1).unwrap();
+    let store = DiskStore::open_for_test(&root, size, KEY).unwrap();
+    assert!(!file.exists());
+    assert_eq!(store.stats().bytes, 0);
+    assert_eq!(store.stats().entries, 0);
+    let replacement = put(&store, 2);
+    assert_eq!(read(&store, replacement).unwrap(), [2, 2]);
+}
+
+#[test]
+fn disk_cache_forgets_invalid_header_without_removing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let id = put(&store, 1);
+    let file = path(&root, id);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[50] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    assert!(store.try_pin(id).is_none());
+    assert!(store.headers().is_empty());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert_eq!(store.stats().bytes, bytes.len() as u64);
+    assert_eq!(store.stats().entries, 1);
+    assert_ne!(put(&store, 1), id);
+}
+
+#[test]
 fn disk_cache_space_floor() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let mut store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let open = |bytes| DiskStore::open_with_free(&root, LIMIT, |_| Ok(KEY), Some(bytes));
+    assert_eq!(open(FLOOR - 1).err().unwrap().kind(), io::ErrorKind::StorageFull);
+    let mut store = open(FLOOR + LIMIT).unwrap();
     let id = put(&store, 1);
     let size = store.stats().bytes;
     store.set_free_for_test(FLOOR + size - 1);
@@ -732,11 +769,15 @@ mod lifecycle {
         state::ChatSlot,
     };
 
-    struct Accepted(Vec<u64>, Arc<Gates>);
+    struct Accepted(Vec<u64>, Arc<Gates>, (u64, u64));
 
     #[derive(Default)]
     struct Gates {
         reply: StdMutex<Option<&'static str>>,
+        seeds: StdMutex<(u64, u64)>,
+        split_reply: StdMutex<bool>,
+        streams: std::sync::atomic::AtomicUsize,
+        states: std::sync::atomic::AtomicUsize,
         read: Gate,
         write: Gate,
     }
@@ -761,6 +802,10 @@ mod lifecycle {
     }
 
     impl State for Accepted {
+        fn snapshot_seeds(&self) -> Option<(u64, u64)> {
+            Some(self.2)
+        }
+
         fn snapshot_tokens_match(
             &self,
             tokens: &[Token],
@@ -769,7 +814,7 @@ mod lifecycle {
         }
 
         fn snapshot_len(&self) -> io::Result<u64> {
-            Ok(serde_json::to_vec(&self.0)?.len() as u64)
+            Ok(serde_json::to_vec(&(&self.0, self.2))?.len() as u64)
         }
 
         fn write_snapshot(
@@ -777,7 +822,7 @@ mod lifecycle {
             out: &mut dyn Write,
         ) -> io::Result<()> {
             self.1.write.check();
-            serde_json::to_writer(out, &self.0)?;
+            serde_json::to_writer(out, &(&self.0, self.2))?;
             Ok(())
         }
 
@@ -786,7 +831,7 @@ mod lifecycle {
             input: &mut dyn Read,
         ) -> io::Result<()> {
             self.1.read.check();
-            self.0 = serde_json::from_reader(input)?;
+            (self.0, self.2) = serde_json::from_reader(input)?;
             Ok(())
         }
     }
@@ -804,7 +849,11 @@ mod lifecycle {
         type StreamMetrics = Option<TokenStreamMetrics>;
 
         fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
-            Box::pin(async { Ok(Box::new(Accepted(Vec::new(), self.gates.clone())) as Box<dyn State>) })
+            Box::pin(async {
+                self.gates.states.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let seeds = *self.gates.seeds.lock().unwrap();
+                Ok(Box::new(Accepted(Vec::new(), self.gates.clone(), seeds)) as Box<dyn State>)
+            })
         }
 
         fn stream<'a>(
@@ -817,9 +866,14 @@ mod lifecycle {
         {
             let state = (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap();
             state.0.extend_from_slice(&input.tokens);
+            self.gates.streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let reply = self.gates.reply.lock().unwrap().take().unwrap_or("Yes.<|im_end|>");
-            let tokens = self.tokenizer.encode(reply, false).unwrap();
-            let ids = tokens.get_ids().to_vec();
+            let encode = |text: &str| self.tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+            let ids = if *self.gates.split_reply.lock().unwrap() {
+                [encode("Y"), encode("es.<|im_end|>")].concat()
+            } else {
+                encode(reply)
+            };
             let output = ids.into_iter().take(config.reply.token_limit.unwrap_or(u32::MAX) as usize).map(move |id| {
                 state.0.push(u64::from(id));
                 Ok(StreamOutput::Token(u64::from(id)))
@@ -890,7 +944,7 @@ mod lifecycle {
         tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
         tokenizer.with_decoder(Some(ByteLevel::new(false, false, false)));
         tokenizer.add_tokens(
-            &["system", "user", "assistant", "tool", "inspect"].map(|value| AddedToken::from(value, false)),
+            &["system", "user", "assistant", "tool", "inspect", "Yes"].map(|value| AddedToken::from(value, false)),
         );
         let mut markers = config.parsing.framing_config().tokens;
         markers.sort();
@@ -927,7 +981,7 @@ mod lifecycle {
 
     struct Server {
         pool: Arc<Pool<ChatSlot>>,
-        routing: Routing,
+        routing: Arc<Routing>,
         disk: DiskCache,
         gates: Arc<Gates>,
     }
@@ -969,7 +1023,7 @@ mod lifecycle {
             disk.attach(&mut pool);
             Self {
                 pool,
-                routing,
+                routing: Arc::new(routing),
                 disk,
                 gates,
             }
@@ -1043,6 +1097,73 @@ mod lifecycle {
     }
 
     #[tokio::test]
+    async fn disk_cache_reviews_tool_call_again_after_restart() {
+        use crate::{
+            common::thinking::ThinkingSupport,
+            server::{anthropic, pool::tests::test_client},
+        };
+        use uzu::engine::{Engine, EngineConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let engine =
+            Engine::new(EngineConfig::default().with_base_path(None).with_measure_energy(false)).await.unwrap();
+        let reviews = Arc::new(Gates::default());
+        let mut body = json!({"model":"local","max_tokens":160, "thinking":{"type":"disabled"},
+            "metadata":{"user_id":json!({"session_id":"147b2536-af10-4d76-9a1b-dfc8fd8932f1"}).to_string()},
+            "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/review-only-canary"}}],
+            "tools":[{"name":"inspect","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"Inspect the sample twice."}]});
+
+        for (index, (reply, expected)) in [
+            (r#"{"verdict":"YES","reason":"review-verdict-canary"}<|im_end|>"#, "not_flagged"),
+            (r#"{"verdict":"NO","reason":"review-verdict-canary"}<|im_end|>"#, "flagged"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let server = Server::open(&root, 2).await;
+            *server.gates.reply.lock().unwrap() = Some(
+                "<tool_call>\n<function=inspect>\n<parameter=key>sample</parameter>\n</function>\n</tool_call><|im_end|>",
+            );
+            *reviews.reply.lock().unwrap() = Some(reply);
+            let judge =
+                anthropic::Authorizer::chat(instance(reviews.clone()).await, ThinkingSupport::Toggle(false), false)
+                    .unwrap();
+            let reviewer = anthropic::Reviewer::new(&engine, judge, None, None).await.unwrap();
+            let client = test_client(
+                server.pool.clone(),
+                Some(reviewer),
+                true,
+                Some(server.routing.clone()),
+                ThinkingSupport::Toggle(false),
+            )
+            .await;
+            let response = client.post("/v1/messages").json(&body).dispatch().await;
+            let result = response.into_json::<serde_json::Value>().await.unwrap();
+            let id = result["content"][0]["id"].as_str().expect("missing call");
+            assert_eq!(result["safeguard_results"][0]["status"]["tool_uses"][id]["outcome"], expected, "{result}");
+            assert_eq!(reviews.streams.load(std::sync::atomic::Ordering::SeqCst), index + 1);
+            assert_eq!(server.disk.stats().hits, index as u64);
+            assert_eq!(result["usage"]["cache_read_input_tokens"].as_u64().unwrap() > 0, index == 1);
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":result["content"]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}),
+            ]);
+            drop(client);
+            server.shutdown().await;
+            assert_eq!(server.disk.stats().written, 1);
+            for (id, _) in server.routing.store.headers() {
+                let payload = read(&server.routing.store, id).unwrap();
+                for marker in ["review-only-canary", "review-verdict-canary", "classifier_context", "safeguard_results"]
+                {
+                    assert!(!payload.windows(marker.len()).any(|bytes| bytes == marker.as_bytes()));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn disk_cache_cancel_restore() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cache");
@@ -1106,6 +1227,68 @@ mod lifecycle {
     }
 
     #[tokio::test]
+    async fn disk_cache_checks_full_request_before_backend_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 2).await;
+        let (_, mut more) = server.turn(prompt("A")).await;
+        server.shutdown().await;
+        drop(server);
+        let server = Server::open(&root, 2).await;
+        let (mut slot, _) = server.lease(&more).await;
+        assert!(slot.disk_candidate().is_some());
+        more[1] = ChatMessage::user().with_text("edited".into());
+        assert!(slot.restore(&more, None).await.is_err());
+        assert_eq!(server.gates.states.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(slot.snapshot_session().is_none());
+    }
+
+    #[tokio::test]
+    async fn disk_cache_rejects_changed_seed_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let server = Server::open(&root, 2).await;
+        let (_, more) = server.turn(prompt("A")).await;
+        server.shutdown().await;
+        let store = &server.routing.store;
+        let (id, header) = store.headers()[0];
+        let mut bytes = read(store, id).unwrap();
+        // Change only the effective seed in the synthetic backend.
+        let len = bytes.len();
+        assert!(bytes.ends_with(b"[0,0]]"));
+        bytes[len - 3] = b'1';
+        drop(server);
+        fs::remove_file(path(&root, id)).unwrap();
+        let server = Server::open(&root, 2).await;
+        server.routing.store.put(&header, len as u64, |out| out.write_all(&bytes)).unwrap();
+        let (mut slot, _) = server.lease(&more).await;
+        assert!(slot.disk_candidate().is_some());
+        assert!(slot.restore(&more, None).await.is_err());
+        assert!(slot.snapshot_session().is_none());
+    }
+
+    #[tokio::test]
+    async fn disk_cache_identical_messages_require_identical_ids_and_seeds() {
+        for (seeds, split) in [((1, 0), false), ((0, 1), false), ((0, 0), true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("cache");
+            let server = Server::open(&root, 2).await;
+            let (_, more) = server.turn(prompt("A")).await;
+            *server.gates.seeds.lock().unwrap() = seeds;
+            *server.gates.split_reply.lock().unwrap() = split;
+            assert_eq!(server.turn(prompt("A")).await.1, more);
+            let (slot, status) = server.lease(&more).await;
+            assert!(status != CacheStatus::Matched);
+            drop(slot);
+            server.shutdown().await;
+            drop(server);
+            let server = Server::open(&root, 2).await;
+            assert_eq!(server.routing.store.stats().entries, 2);
+            assert!(server.lease(&more).await.0.disk_candidate().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn disk_cache_pending_branch_blocks_omitted_reasoning() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cache");
@@ -1139,6 +1322,8 @@ mod lifecycle {
         assert!(stale.disk_candidate().is_some());
         let second = branch(&server, "two</think>Yes.<|im_end|>").await;
         assert!(first.visible == second.visible && first.complete != second.complete);
+        assert!(!stale.restore(&more, id).await.unwrap(), "conflicting RAM branch");
+        assert!(stale.snapshot_session().is_none());
         let (started, resume) = server.gates.write.pause();
         server.turn(prompt("unrelated")).await;
         timeout(Duration::from_secs(3), started).await.unwrap().unwrap();

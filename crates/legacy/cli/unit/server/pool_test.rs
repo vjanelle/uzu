@@ -182,13 +182,23 @@ async fn client_with_routes(
     supports_token_count: bool,
     routing: Option<Arc<crate::server::disk_cache::identity::Routing>>,
 ) -> Client {
+    test_client(pool, reviewer, supports_token_count, routing, ThinkingSupport::Unsupported).await
+}
+
+pub(in crate::server) async fn test_client(
+    pool: Arc<Pool<ChatSlot>>,
+    reviewer: Option<anthropic::Reviewer>,
+    supports_token_count: bool,
+    routing: Option<Arc<crate::server::disk_cache::identity::Routing>>,
+    thinking_support: ThinkingSupport,
+) -> Client {
     let server = rocket::build()
         .manage(ChatState {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk: None,
             pool,
             supports_token_count,
-            thinking_support: ThinkingSupport::Unsupported,
+            thinking_support,
             prefix_cache: true,
             routing,
         })

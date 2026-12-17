@@ -16,7 +16,7 @@ use shoji::types::{
     basic::ToolCall,
     session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
-use uzu::session::chat::{ChatInstance, ChatInstanceKind};
+use uzu::session::chat::{ChatInstance, ChatInstanceKind, ChatSession};
 
 use crate::server::{chat_completions::extends_history, dashboard::Api, request_info::ServerKey};
 
@@ -132,7 +132,7 @@ impl ArtifactGuard {
     ) -> io::Result<Digest> {
         self.check(root)?;
         // A checkout record verifies only file lengths. Hash the contents.
-        let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX01 UZUC-1 UZUM-1 history-1");
+        let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX01 UZUC-1 UZUM-1 history-2");
         field(&mut hash, layout);
         for &name in ARTIFACTS {
             let file = match File::open(root.join(name)) {
@@ -288,11 +288,12 @@ impl From<super::Header> for HistoryKey {
     }
 }
 
-// Metadata contains only the validated routing hint and generated calls by
-// message position. Nagare keeps the sampled calls and all tool result links.
+// Bind the visible conversation to the accepted IDs and both seeds. The
+// writer computes a separate digest over the full snapshot for deduplication.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
+    accepted: Digest,
     session: Option<String>,
     calls: BTreeMap<usize, Vec<ToolCall>>,
 }
@@ -311,9 +312,42 @@ fn linked_calls(calls: &[ToolCall]) -> Option<HashMap<&str, &str>> {
 impl History {
     pub fn new(session: Option<&str>) -> Self {
         Self {
+            accepted: [0; 32],
             session: session.map(str::to_owned),
             calls: BTreeMap::new(),
         }
+    }
+
+    fn accepted(
+        chat: &ChatSession,
+        namespace: &Digest,
+    ) -> Option<Digest> {
+        chat.snapshot_identity(|tokens, (backend, effective)| {
+            let mut hash = Hasher::new_keyed(namespace);
+            hash.update(b"uzu/branch/v1").update(&backend.to_le_bytes()).update(&effective.to_le_bytes());
+            for token in tokens {
+                hash.update(&token.id.to_le_bytes());
+            }
+            *hash.finalize().as_bytes()
+        })
+        .ok()
+    }
+
+    pub fn bind_accepted(
+        &mut self,
+        chat: &ChatSession,
+        namespace: &Digest,
+    ) -> Option<()> {
+        self.accepted = Self::accepted(chat, namespace)?;
+        Some(())
+    }
+
+    pub fn matches_accepted(
+        &self,
+        chat: &ChatSession,
+        namespace: &Digest,
+    ) -> bool {
+        Self::accepted(chat, namespace) == Some(self.accepted)
     }
 
     pub fn record(
@@ -462,6 +496,7 @@ impl History {
         for (i, message) in saved.iter().enumerate() {
             digests.push(message, self.emitted(i, message)?)?;
         }
+        field(&mut digests.complete, &self.accepted);
         (!saved.is_empty()).then(|| digests.boundary(saved.len()))
     }
 }
@@ -543,6 +578,16 @@ impl Digests {
 }
 
 impl HistoryKey {
+    pub(super) fn conflicts(
+        self,
+        other: Self,
+    ) -> bool {
+        other.namespace == self.namespace
+            && other.message_count == self.message_count
+            && other.visible == self.visible
+            && other.complete != self.complete
+    }
+
     pub fn prefixes(
         messages: &[ChatMessage],
         session: Option<&str>,

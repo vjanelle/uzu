@@ -35,6 +35,10 @@ impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {
         Some(self.value.lock().cache_bytes())
     }
 
+    fn snapshot_seeds(&self) -> Option<(u64, u64)> {
+        Some((self.sampling_seed, self.value.lock().sampling_seed()))
+    }
+
     fn snapshot_tokens_match(
         &self,
         tokens: &[shoji::types::basic::Token],

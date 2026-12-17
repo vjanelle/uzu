@@ -152,6 +152,7 @@ If the client cannot supply the complete history, the server can miss the cache.
   These settings leave existing files in place.
 
 The encrypted files can contain sensitive messages, reasoning and tool results. Keep the directory private.
+Verbose file logs can also contain prompts, replies and token IDs. Cache encryption does not protect these logs.
 The local macOS Keychain stores the encryption key. If the key or directory lock is unavailable, the server uses RAM only.
 If you lose the key, existing records cannot be recovered. The server does not replace the key while those records exist.
 To clear the cache, stop the server. Remove only `~/.cache/uzu/prefix-cache/`. Keep the model directories.

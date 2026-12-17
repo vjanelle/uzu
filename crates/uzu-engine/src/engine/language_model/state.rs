@@ -37,6 +37,10 @@ impl<B: Backend> LanguageModelState<B> {
         &self.tokens
     }
 
+    pub fn sampling_seed(&self) -> u64 {
+        self.prng.seed()
+    }
+
     pub fn set_sampling_seed(
         &mut self,
         sampling_seed: u64,

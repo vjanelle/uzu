@@ -83,8 +83,12 @@ impl ChatSlot {
         }
     }
 
+    pub fn ready_key(&self) -> Option<HistoryKey> {
+        self.route.lock().unwrap().as_ref()?.ready
+    }
+
     pub fn eligible(&self) -> bool {
-        self.route.lock().unwrap().as_ref().is_some_and(|route| route.ready.is_some())
+        self.ready_key().is_some()
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -153,7 +157,11 @@ impl ChatSlot {
         let Some(route) = guard.as_mut() else {
             return Err(incoming);
         };
-        if route.disk_candidate.take().is_none() || route.namespace != key.namespace || self.chat.get().is_some() {
+        if route.disk_candidate.take().is_none()
+            || route.namespace != key.namespace
+            || self.chat.get().is_some()
+            || !history.matches_accepted(&session, &key.namespace)
+        {
             return Err(incoming);
         }
         let suffix = session.validate_continuation(incoming, |messages, saved| {
@@ -195,6 +203,11 @@ impl ChatSlot {
         };
         if let Some(chat) = self.chat.get() {
             route.disk_candidate = None;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if self.disk.is_some() && route.history.bind_accepted(chat, &route.namespace).is_none() {
+                route.ready = None;
+                return;
+            }
             route.ready = chat
                 .try_with_messages(|saved| {
                     if !route.history.record(saved, calls) {
@@ -299,16 +312,15 @@ impl Admission<ChatSlot> {
         let slot = self.select(|idle| {
             // Only fixed-size keys are inspected while the idle pool is locked.
             routing.include_disk(&mut candidates);
-            let key = |slot: &ChatSlot| slot.route.lock().unwrap().as_ref().and_then(|r| r.ready);
             for (slot, _) in idle {
-                if let Some(key) = key(slot) {
+                if let Some(key) = slot.ready_key() {
                     candidates.ram(key);
                 }
             }
             idle.iter()
                 .enumerate()
                 .filter_map(|(i, (slot, _))| {
-                    let key = key(slot)?;
+                    let key = slot.ready_key()?;
                     candidates.accepts(key).then_some((key.message_count, i))
                 })
                 .max()

@@ -232,6 +232,7 @@ impl DiskCache {
         }
     }
 
+    /// Resolve the selected header and count the outcome of one disk attempt.
     pub async fn read(
         &self,
         lease: &Lease<ChatSlot>,
@@ -328,6 +329,8 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Recheck both tiers and pin the record. The blocking worker authenticates
+    /// the file and restores a private session before returning it to the lease.
     async fn restore(
         &self,
         key: &HistoryKey,
@@ -336,10 +339,18 @@ impl Reader<'_> {
         let Ok(permit) = self.disk.0.reader.clone().try_acquire_owned() else {
             return Ok(None);
         };
+        let Some(claim) = self.lease.with_idle(|idle| {
+            if idle.iter().any(|(slot, _)| slot.ready_key().is_some_and(|other| key.conflicts(other))) {
+                return None;
+            }
+            self.disk.0.store.claim(self.id)
+        }) else {
+            return Ok(None);
+        };
         let admission = self.lease.hold();
         let slot = self.lease.private_copy(self.session_id);
         let store = self.disk.0.store.clone();
-        let (key, id) = (*key, self.id);
+        let key = *key;
         let cancel = Cancel(Arc::default());
         let cancelled = cancel.0.clone();
         let incoming = messages.to_vec();
@@ -351,11 +362,7 @@ impl Reader<'_> {
             if cancelled.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            let mut pin = store.try_pin(id).ok_or(io::ErrorKind::InvalidData)?;
-            // A conflicting branch can finish between selection and this pin.
-            if store.ambiguous(key) {
-                return Ok(None);
-            }
+            let mut pin = claim.open(&store).ok_or(io::ErrorKind::InvalidData)?;
             let header = *pin.header();
             if HistoryKey::from(header) != key
                 || header.metadata_len > MAX_METADATA

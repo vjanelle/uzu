@@ -75,27 +75,40 @@ fn next_logits(
 #[uzu_test]
 #[ignore]
 fn snapshot_restores_accepted_state() {
+    check_accepted_state(3075, 4096);
+}
+
+#[uzu_test]
+#[ignore]
+fn snapshot_restores_84k_accepted_state() {
+    check_accepted_state(84_003, 86_016);
+}
+
+fn check_accepted_state(
+    prompt_len: usize,
+    capacity: u32,
+) {
     let runtime = Runtime::new().unwrap();
     let engine = block_on(Engine::<Metal>::new()).unwrap();
     let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
-    let mut original = model.create_empty_state(Some(4096), 42).unwrap();
+    let mut original = model.create_empty_state(Some(capacity), 42).unwrap();
     // Scheduled batches skip early draft rows, wrap the 2048-row ring and leave a three-key index tail.
     let encode = |text: &str| {
         model.tokenizer().encode(text, false).unwrap().get_ids().iter().map(|&t| u64::from(t)).collect::<Vec<_>>()
     };
     let line = encode("The quick brown fox jumps over the lazy dog.\n");
-    let prompt = line.iter().copied().cycle().take(3075).collect::<Vec<_>>();
+    let prompt = line.iter().copied().cycle().take(prompt_len).collect::<Vec<_>>();
     turn(&runtime, &model, &mut original, &prompt);
-    let mut restored = model.create_empty_state(Some(4096), 0).unwrap();
+    let mut restored = model.create_empty_state(Some(capacity), 0).unwrap();
     let predicted = model.snapshot_len(&original).unwrap();
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(predicted as usize);
     model.write_snapshot(&mut original, &mut data).unwrap();
     let written = data.len() as u64;
     assert_eq!(written, predicted);
     model.read_snapshot(&mut restored, &mut data.as_slice()).unwrap();
     assert_eq!(restored.tokens(), original.tokens());
     assert_eq!(restored.prng.seed(), 42);
-    let mut second = Vec::new();
+    let mut second = Vec::with_capacity(data.len());
     model.write_snapshot(&mut restored, &mut second).unwrap();
     assert!(second == data, "Restored model state differs from accepted state");
     drop(second);
@@ -105,10 +118,11 @@ fn snapshot_restores_accepted_state() {
         let greedy_after_restore = turn(&runtime, &model, &mut restored, &input);
         assert_eq!(greedy_after_restore, greedy_after_ram);
     }
+    drop(restored);
     // Compare the next-token distributions from exactly the same accepted turn.
     // Independent MoE runs can diverge internally even with the same greedy IDs.
-    let mut resumed = model.create_empty_state(Some(4096), 0).unwrap();
-    let mut data = Vec::new();
+    let mut resumed = model.create_empty_state(Some(capacity), 0).unwrap();
+    let mut data = Vec::with_capacity(model.snapshot_len(&original).unwrap() as usize);
     model.write_snapshot(&mut original, &mut data).unwrap();
     model.read_snapshot(&mut resumed, &mut data.as_slice()).unwrap();
     let reference = next_logits(&model, &mut original);
@@ -120,7 +134,7 @@ fn snapshot_restores_accepted_state() {
         .collect::<Vec<_>>();
     let mean_kl = divergences.iter().sum::<f64>() / divergences.len() as f64;
     let max_kl = divergences.iter().copied().fold(0.0, f64::max);
-    println!("KL mean {mean_kl:.6}, max {max_kl:.6}");
+    println!("{prompt_len} prompt tokens, KL mean {mean_kl:.6}, max {max_kl:.6}");
     assert!(mean_kl < 0.005 && max_kl < 0.025);
 }
 
@@ -143,6 +157,20 @@ fn snapshot_rejects_invalid_layout() {
     next_logits(&model, &mut state);
     let pending_accept = model.snapshot_len(&state);
     assert!(bad_layout.is_err() && truncated.is_err() && pending_accept.is_err());
+}
+
+impl<'a> Snapshot<'a, Metal> {
+    pub(crate) fn test_export(
+        context: &'a <Metal as crate::backends::common::Backend>::Context,
+        out: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            stream: Stream::Export(out),
+            length: 0,
+            context,
+            staging: None,
+        }
+    }
 }
 
 // Have the actual Metal kernel mark live keys. An inverse layout bug will
@@ -199,12 +227,7 @@ fn snapshot_excludes_padding_and_rejected_rows() {
                 {
                     let ranges = live_ranges(layout, rows, plane).unwrap();
                     let mut encoded = Vec::new();
-                    let mut snapshot = Snapshot::<Metal> {
-                        stream: Stream::Export(&mut encoded),
-                        length: 0,
-                        context: &context,
-                        staging: None,
-                    };
+                    let mut snapshot = Snapshot::test_export(&context, &mut encoded);
                     snapshot.ranges(b"TEST", MaybeMut::Const(buffer), &ranges).unwrap();
                     let payload = &encoded[12..];
                     assert_eq!(payload.len(), (rows * heads * stride) as usize);

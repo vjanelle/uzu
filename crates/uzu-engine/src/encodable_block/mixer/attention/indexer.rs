@@ -316,3 +316,7 @@ impl<B: Backend> IndexerCache<B> {
         }
     }
 }
+
+#[cfg(all(test, backend = "metal"))]
+#[path = "../../../../unit/encodable_block/indexer_snapshot_test.rs"]
+mod tests;
