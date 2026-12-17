@@ -81,10 +81,24 @@ impl MoeMatmul {
             16 * 64
         }
     }
+
+    pub fn staged_gate_up_workers(
+        self,
+        grouped: bool,
+        int8_mxu: bool,
+        gpu_core_count: u32,
+    ) -> u32 {
+        let workers_per_core = if grouped && int8_mxu && gpu_core_count >= 20 {
+            8
+        } else {
+            4
+        };
+        workers_per_core * gpu_core_count
+    }
 }
 
 #[gpu_type]
-pub struct MoeScratch<'a, S: GpuBuffer<Backend = Metal>, ExpertIds: BufferMut<Backend = Metal>> {
+pub struct MoeScratch<'a, S: GpuBuffer<Metal>, ExpertIds: BufferMut<Metal>> {
     #[buffer(atomic, type = f32)]
     pub logits: Option<&'a mut S>,
     #[buffer(atomic, type = f32)]
