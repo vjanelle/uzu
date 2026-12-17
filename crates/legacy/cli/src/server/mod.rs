@@ -1,6 +1,8 @@
 pub mod anthropic;
 mod content_part;
 mod dashboard;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod disk_cache;
 mod error;
 mod log;
 mod pool;
