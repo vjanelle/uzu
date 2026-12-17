@@ -4,7 +4,9 @@ use shoji::types::{
     basic::TokenId,
     session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
-use token_stream_parser::{Parser as _, reduction::ReductionParserSection, token_stream::TokenStreamParser};
+use token_stream_parser::{
+    Parser as _, ParserState as _, reduction::ReductionParserSection, token_stream::TokenStreamParser,
+};
 
 use super::{Error, HanashiEncodingImpl, config::HanashiConfig};
 
@@ -68,17 +70,7 @@ impl HanashiEncodingImpl {
 
         // Build the candidate separately: parsing/validation errors must not damage the
         // encoding that still describes the live backend. Replay the exact cached tokens.
-        let mut candidate = self.empty_copy()?;
-        for message in &messages {
-            candidate.validator.validate_next(&message.role)?;
-        }
-        if messages
-            .iter()
-            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })))
-        {
-            candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
-        }
-        candidate.state.messages = messages;
+        let mut candidate = self.continuation_candidate(messages)?;
         if has_preamble {
             for token in &self.state.tokens {
                 candidate.push_token_to_parser(token, true)?;
@@ -103,6 +95,102 @@ impl HanashiEncodingImpl {
         *self = candidate;
 
         Ok(Some(suffix_ids))
+    }
+
+    /// Reconstruct the validator, framing parser and streaming decoder without
+    /// re-tokenizing model output. The sampled IDs can differ from a fresh render.
+    pub(crate) fn rebuild_continuation(
+        &self,
+        messages: &[ChatMessage],
+        ids: &[TokenId],
+    ) -> Result<Self, Error> {
+        let mut candidate = self.continuation_candidate(self.fill_default_content(messages)?)?;
+        for &id in ids {
+            if candidate.tokenizer.id_to_token(id).is_none() {
+                return Err(Error::UnableToDecodeToken);
+            }
+            let token = candidate.resolve_token(id, true)?;
+            candidate.push_token_to_parser(&token, true)?;
+            candidate.state.tokens.push(token);
+        }
+        candidate.parser.flush_extraction();
+        candidate.update_messages_from_parser_state()?;
+        if !candidate.has_completed_boundary() || candidate.state.messages.len() != messages.len() {
+            return Err(Error::InvalidStreamedContent);
+        }
+        Ok(candidate)
+    }
+
+    pub(crate) fn has_completed_boundary(&self) -> bool {
+        // The reduction parser marks nested groups finished on an ancestor
+        // close, even when the model omitted the group's closing token.
+        fn complete(section: &ReductionParserSection) -> bool {
+            let ReductionParserSection::Group {
+                name,
+                open,
+                close,
+                sections,
+                ..
+            } = section
+            else {
+                return true;
+            };
+            if open.is_some() && close.is_none() {
+                return false;
+            }
+            if name == "tool_call" {
+                // Qwen4 extracts only complete parameters. Reject a partial
+                // parameter instead of saving the remaining subset.
+                let body: String =
+                    sections.iter().flat_map(|part| part.tokens()).map(|token| token.value.as_str()).collect();
+                let Some(call) = body.trim().strip_suffix("</function>") else {
+                    return false;
+                };
+                let Some((_, mut rest)) = call.strip_prefix("<function=").and_then(|text| text.split_once('>')) else {
+                    return false;
+                };
+                while !rest.trim().is_empty() {
+                    let Some((_, after)) = rest
+                        .trim_start()
+                        .strip_prefix("<parameter=")
+                        .and_then(|text| text.split_once('>'))
+                        .and_then(|(_, text)| text.split_once("</parameter>"))
+                    else {
+                        return false;
+                    };
+                    rest = after;
+                }
+            }
+            sections.iter().all(complete)
+        }
+
+        self.pending_framing_tokens.is_empty()
+            && self.config.rendering.jinja.preamble_control_key.is_some()
+            && self.parser.reduction().state().sections.last().is_some_and(complete)
+            && Self::completed_boundary(&self.parser).is_some_and(|(_, close)| {
+                self.state
+                    .tokens
+                    .last()
+                    .is_some_and(|last| last.is_special && last.id == close.id && last.value == close.value)
+            })
+    }
+
+    fn continuation_candidate(
+        &self,
+        messages: Vec<ChatMessage>,
+    ) -> Result<Self, Error> {
+        let mut candidate = self.empty_copy()?;
+        for message in &messages {
+            candidate.validator.validate_next(&message.role)?;
+        }
+        if messages
+            .iter()
+            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })))
+        {
+            candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
+        }
+        candidate.state.messages = messages;
+        Ok(candidate)
     }
 
     fn empty_copy(&self) -> Result<Self, Error> {

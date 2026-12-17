@@ -87,6 +87,27 @@ impl Encoding {
         }
     }
 
+    /// Rebuild the decoder and parser for a closed Hanashi turn.
+    pub fn rebuild_continuation(
+        &self,
+        messages: &[ChatMessage],
+        ids: &[TokenId],
+    ) -> Result<Self, Error> {
+        match self {
+            Self::Hanashi(inner) => Ok(Self::Hanashi(inner.rebuild_continuation(messages, ids)?)),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => Err(hanashi::Error::InvalidStreamedContent.into()),
+        }
+    }
+
+    pub fn has_completed_boundary(&self) -> bool {
+        match self {
+            Self::Hanashi(inner) => inner.has_completed_boundary(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => false,
+        }
+    }
+
     pub fn flush(&mut self) -> Result<bool, Error> {
         match self {
             Self::Hanashi(inner) => inner.flush().map_err(Into::into),

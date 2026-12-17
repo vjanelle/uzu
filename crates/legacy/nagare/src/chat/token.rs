@@ -1,3 +1,6 @@
+#[path = "snapshot.rs"]
+mod snapshot;
+
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, stream};
@@ -48,6 +51,8 @@ pub struct Session {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
     prefix_valid: bool,
+    snapshot: snapshot::Turn,
+    qwen4: bool,
     cached_image_ids: Vec<ImageHash>,
     image_extra_tokens: usize,
     // Declared last: the model files stay in place until everything reading them is gone.
@@ -101,6 +106,12 @@ impl Session {
             name: None,
         };
 
+        let qwen4 = matches!(
+            encoding_config,
+            Some(EncodingConfig::Hanashi {
+                config: hanashi::chat::hanashi::config::HanashiConfig::Qwen4,
+            })
+        );
         let encoding = match encoding_config {
             Some(EncodingConfig::Hanashi {
                 config,
@@ -139,6 +150,8 @@ impl Session {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
+            snapshot: snapshot::Turn::default(),
+            qwen4,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
             _checkpoint: checkpoint,
@@ -153,6 +166,7 @@ impl Session {
     }
 
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
+        self.snapshot = snapshot::Turn::default();
         self.prefix_valid = false;
         self.encoding.reset().map_err(ChatSessionError::backend)?;
         self.state_reset().await?;
@@ -194,14 +208,12 @@ impl Session {
             grammar_trigger: self.encoding.grammar_trigger().map(str::to_owned),
         };
         let stream = instance.stream(&self.input, self.state.as_mut(), stream_config, cancel_token.clone());
-        let output_tokens_start = self.encoding.state().tokens.len();
 
         let stream_state = StreamingState {
             config: config.clone(),
             cancel_token,
             encoding: &mut self.encoding,
             prefix_valid: &mut self.prefix_valid,
-            output_tokens_start,
             max_context_length: self.instance.max_context_length(),
             stop_token_ids: self.stop_token_ids.clone(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -277,6 +289,13 @@ impl Session {
         &mut self,
         messages: &[ChatMessage],
     ) -> Result<usize, ChatSessionError> {
+        if let snapshot::Turn::Prepared {
+            cached,
+            ..
+        } = std::mem::take(&mut self.snapshot)
+        {
+            return Ok(cached);
+        }
         // Every image renders to the same tokens, so the cached prefix is reusable only if its images are the same too
         let ordered = self.encoding.ordered_messages(messages);
         let image_hashes = if self.encoding.image_pad_token_id().is_some() {
@@ -309,12 +328,7 @@ impl Session {
 
         self.state_reset().await?;
         if cached_images_match {
-            let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
-            let rendered_text = self.encoding.state().text();
-            tracing::warn!(
-                "Reprefill: {}",
-                describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
-            );
+            tracing::warn!("Reprefill: the rendered token prefix changed");
         } else {
             tracing::warn!("Reprefill: an image in the cached prompt changed");
         }
@@ -460,58 +474,11 @@ impl Session {
     }
 }
 
-fn describe_reprefill(
-    cached: &[Token],
-    rendered: &[Token],
-    cached_text: &str,
-    rendered_text: &str,
-) -> String {
-    let text_difference = cached_text.bytes().zip(rendered_text.bytes()).take_while(|(a, b)| a == b).count();
-    let token_difference = cached.iter().zip(rendered).take_while(|(a, b)| a.id == b.id).count();
-    let reason = if rendered_text.starts_with(cached_text) {
-        "rendered token IDs changed"
-    } else if cached_text.starts_with(rendered_text) {
-        "rendered prompt is shorter than cached text"
-    } else {
-        "rendered text changed"
-    };
-    let token_difference_description = if token_difference == cached.len() && token_difference == rendered.len() {
-        "none (token IDs match)".to_string()
-    } else {
-        let describe = |token: Option<&Token>| {
-            token.map_or_else(|| "<end>".to_string(), |token| format!("{} ({:?})", token.id, token.value))
-        };
-        format!(
-            "{token_difference} (0-based), cached={}, rendered={}",
-            describe(cached.get(token_difference)),
-            describe(rendered.get(token_difference)),
-        )
-    };
-    let context = |label: &str, tokens: &[Token]| {
-        let start = token_difference.saturating_sub(3);
-        let end = (token_difference + 4).min(tokens.len());
-        let window: Vec<_> = tokens[start..end].iter().map(|token| (token.id, token.value.as_str())).collect();
-        format!("{label}[{start}..{end}]={window:?}")
-    };
-    format!(
-        "{reason}; discarding {} cached tokens, prefilling {} tokens; \
-         first_text_difference_byte={text_difference} (0-based), cached_bytes={}, rendered_bytes={}; \
-         first_token_difference={token_difference_description}; {}; {}",
-        cached.len(),
-        rendered.len(),
-        cached_text.len(),
-        rendered_text.len(),
-        context("cached_tokens", cached),
-        context("rendered_tokens", rendered),
-    )
-}
-
 struct StreamingState<'a> {
     config: ChatReplyConfig,
     cancel_token: CancellationToken,
     encoding: &'a mut Encoding,
     prefix_valid: &'a mut bool,
-    output_tokens_start: usize,
     max_context_length: Option<usize>,
     stop_token_ids: Box<[u64]>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -534,12 +501,6 @@ struct StreamingState<'a> {
 impl Drop for StreamingState<'_> {
     fn drop(&mut self) {
         *self.image_extra_tokens = self.cached_image_extra_tokens + self.input_image_extra_tokens();
-
-        // Emit once per generated message, including streams stopped early.
-        tracing::debug!(
-            "Decoded tokens: {:?}",
-            self.encoding.state().tokens[self.output_tokens_start..].iter().map(|token| token.id).collect::<Vec<_>>()
-        );
     }
 }
 

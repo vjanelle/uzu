@@ -107,7 +107,10 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             self.model
                 .create_empty_state(self.max_context_length, sampling_seed)
                 .map_err(|err| ShojiBackendError::from(err.to_string()))
-                .map(|state| Box::new(UzuChatTokenBackendInstanceState::new(state, sampling_seed)) as Box<dyn State>)
+                .map(|state| {
+                    Box::new(UzuChatTokenBackendInstanceState::new(self.model.clone(), state, sampling_seed))
+                        as Box<dyn State>
+                })
         })
     }
 

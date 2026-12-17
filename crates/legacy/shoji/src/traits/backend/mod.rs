@@ -6,6 +6,7 @@ pub mod text_to_speech;
 
 use std::{
     any::Any,
+    io::{self, Read, Write},
     marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
@@ -103,5 +104,33 @@ pub trait State: Send + Sync + Any + 'static {
     /// Bytes of persistent model state, excluding shared weights. Unknown states cannot be budgeted.
     fn cache_bytes(&self) -> Option<usize> {
         None
+    }
+
+    /// Compare all accepted token IDs, including the final stop token.
+    fn snapshot_tokens_match(
+        &self,
+        _tokens: &[crate::types::basic::Token],
+    ) -> bool {
+        false
+    }
+
+    /// Only a successfully closed stream can report a snapshot size.
+    fn snapshot_len(&self) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn write_snapshot(
+        &mut self,
+        _out: &mut dyn Write,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Restore a fresh state. Discard this state on any error.
+    fn read_snapshot(
+        &mut self,
+        _input: &mut dyn Read,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }

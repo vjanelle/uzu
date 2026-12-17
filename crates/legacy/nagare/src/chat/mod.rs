@@ -10,12 +10,20 @@ mod chat_instance;
 mod error;
 mod image;
 pub mod message;
+#[cfg(test)]
+mod snapshot_tests;
 pub mod token;
 pub mod tool_call;
 #[cfg(test)]
 mod tool_cancellation_tests;
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 pub use chat_instance::{ChatInstance, ChatInstanceKind};
 pub use error::ChatSessionError;
@@ -64,13 +72,18 @@ pub enum ChatSessionStreamChunk {
 pub struct ChatSessionStream {
     receiver: Arc<Mutex<mpsc::UnboundedReceiver<ChatSessionStreamChunk>>>,
     cancel_token: CancelToken,
+    drained: Arc<AtomicBool>,
 }
 
 #[bindings::export(Implementation)]
 impl ChatSessionStream {
     #[bindings::export(Method(StreamNext))]
     pub async fn next(&self) -> Option<ChatSessionStreamChunk> {
-        self.receiver.lock().await.recv().await
+        let event = self.receiver.lock().await.recv().await;
+        if event.is_none() {
+            self.drained.store(true, Ordering::Release);
+        }
+        event
     }
 
     #[bindings::export(Method(Getter))]
@@ -384,7 +397,8 @@ impl ChatSession {
 
     async fn execute_turn(
         &self,
-        sender: UnboundedSender<ChatSessionStreamChunk>,
+        sender: &UnboundedSender<ChatSessionStreamChunk>,
+        drained: Arc<AtomicBool>,
         input: Vec<ChatMessage>,
         config: ChatReplyConfig,
         cancel_token: CancellationToken,
@@ -397,6 +411,12 @@ impl ChatSession {
             return;
         }
 
+        // A validated suffix is for one request only.
+        if let Instance::Token(session) = &mut *self.instance.lock().await
+            && session.reject_changed_suffix(&input)
+        {
+            self.messages.lock().await.clear();
+        }
         let mut tool_turns: u32 = 0;
         let mut next_input = input;
         let mut completed_stats = Vec::new();
@@ -405,7 +425,7 @@ impl ChatSession {
             // send message
             let turn_input = std::mem::take(&mut next_input);
             let Some(turn_replies) =
-                self.send_input(&sender, turn_input, config.clone(), cancel_token.clone(), &mut completed_stats).await
+                self.send_input(sender, turn_input, config.clone(), cancel_token.clone(), &mut completed_stats).await
             else {
                 break;
             };
@@ -435,7 +455,13 @@ impl ChatSession {
                     }
                 }
 
-                if has_unfinished_candidates || !self.has_registered_tool_functions(&tool_calls).await {
+                if has_unfinished_candidates || tool_calls.is_empty() {
+                    break;
+                }
+                if !self.has_registered_tool_functions(&tool_calls).await {
+                    if let Instance::Token(session) = &mut *self.instance.lock().await {
+                        session.complete_turn(drained, cancel_token.clone());
+                    }
                     break;
                 }
 
@@ -489,6 +515,13 @@ impl ChatSession {
                     return;
                 }
             } else {
+                if matches!(
+                    turn_replies.last().and_then(|reply| reply.finish_reason.as_ref()),
+                    Some(ChatReplyFinishReason::Stop)
+                ) && let Instance::Token(session) = &mut *self.instance.lock().await
+                {
+                    session.complete_turn(drained, cancel_token.clone());
+                }
                 break;
             }
         }
@@ -688,7 +721,15 @@ impl ChatSession {
         let cancel_token = cancel_token_to_return.inner().clone();
         let (sender, receiver) = mpsc::unbounded_channel();
         let session = self.clone();
-        let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
+        let drained = Arc::new(AtomicBool::new(false));
+        let delivery = drained.clone();
+        let turn = async move {
+            session.execute_turn(&sender, delivery, input, config, cancel_token).await;
+            // Release the session before EOF lets the caller transfer exclusive ownership.
+            drop(session);
+            drop(sender);
+        }
+        .in_current_span();
         #[cfg(feature = "bindings-pyo3")]
         bindings_pyo3::spawn_with_current_task_locals(turn);
         #[cfg(not(feature = "bindings-pyo3"))]
@@ -696,6 +737,7 @@ impl ChatSession {
         ChatSessionStream {
             receiver: Arc::new(Mutex::new(receiver)),
             cancel_token: cancel_token_to_return,
+            drained,
         }
     }
 }
