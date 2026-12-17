@@ -1078,23 +1078,31 @@ mod lifecycle {
         server.shutdown().await;
         let unchanged_save_skipped = server.disk.stats().unchanged == 1 && server.routing.store.stats().entries == 2;
         assert!(all_permits_returned && no_partial_session && unchanged_save_skipped);
-        let id = server.routing.store.headers().into_iter().find(|(_, h)| h.message_count == 3).unwrap().0;
         drop(server);
-        let server = Server::open(&root, 2).await;
-        let file = path(&root, id);
-        let mut bytes = fs::read(&file).unwrap();
-        *bytes.last_mut().unwrap() ^= 1;
-        fs::write(file, bytes).unwrap();
-        assert_eq!(server.turn(more.clone()).await.0, "fresh");
-        assert_eq!(server.disk.stats().failures, 1);
-        assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id));
-        server.turn(prompt("A")).await;
-        server.shutdown().await;
-        assert_eq!(server.disk.stats().written, 1);
-        drop(server);
-        let server = Server::open(&root, 2).await;
-        assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id));
-        assert_eq!(server.turn(more).await.0, "disk");
+        for truncate in [false, true] {
+            let server = Server::open(&root, 2).await;
+            let id = server.routing.store.headers().into_iter().find(|(_, h)| h.message_count == 3).unwrap().0;
+            let file = path(&root, id);
+            let mut bytes = fs::read(&file).unwrap();
+            // Change the indexed file before the restore claims it.
+            if truncate {
+                bytes.pop();
+            } else {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(server.turn(more.clone()).await.0, "fresh");
+            assert_eq!(server.disk.stats().failures, 1);
+            assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id), "truncate={truncate}");
+            assert!(!file.exists());
+            server.turn(prompt("A")).await;
+            server.shutdown().await;
+            assert_eq!(server.disk.stats().written, 1);
+            drop(server);
+            let server = Server::open(&root, 2).await;
+            assert!(server.routing.store.headers().iter().all(|(file, _)| *file != id));
+            assert_eq!(server.turn(more.clone()).await.0, "disk");
+        }
     }
 
     #[tokio::test]

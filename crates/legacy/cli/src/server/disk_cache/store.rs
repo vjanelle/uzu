@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fs::File,
     io::{self, Read, Write},
     path::Path,
     sync::{Arc, Mutex},
@@ -194,7 +195,7 @@ impl DiskStore {
             let meta = file.metadata()?;
             index.stats.bytes = index.stats.bytes.checked_add(meta.len()).ok_or(io::ErrorKind::InvalidData)?;
             index.stats.entries += 1;
-            match Reader::open(file, &encryption, id) {
+            match Reader::open(file, &encryption, id, |_, _| {}) {
                 Ok(reader) => index.insert(id, reader.header, meta.len(), meta.modified()?),
                 Err(e) => match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => (),
@@ -347,7 +348,13 @@ impl DiskStore {
             shared: self.shared.clone(),
             id,
         };
-        let reader = Reader::open(self.shared.dir.read(id).ok()?, &self.encryption, id).ok()?;
+        let file = self.shared.dir.read(id).ok()?;
+        let reader = Reader::open(file, &self.encryption, id, |file, actual| {
+            if actual == header {
+                claim.invalidate(file);
+            }
+        })
+        .ok()?;
         if reader.header != header {
             return None;
         }
@@ -361,6 +368,26 @@ impl DiskStore {
 struct Claim {
     shared: Arc<Shared>,
     id: Id,
+}
+
+impl Claim {
+    fn invalidate(
+        &self,
+        file: &File,
+    ) {
+        let shared = &self.shared;
+        let id = self.id;
+        let entry = shared.index.lock().unwrap().entries.remove(&id);
+        // Keep charging the file if cleanup fails. Do not match or protect it.
+        if let Some(entry) = entry
+            && shared.dir.remove_corrupt(id, file).is_ok()
+        {
+            let mut index = shared.index.lock().unwrap();
+            index.stats.entries -= 1;
+            index.stats.bytes -= entry.bytes;
+            index.stats.evictions += 1;
+        }
+    }
 }
 
 impl Drop for Claim {
@@ -401,18 +428,7 @@ impl Read for PinnedRecord {
         // Only a malformed or unauthenticated payload invalidates its file.
         // Keep cancelled reads, history mismatches and transient I/O errors.
         if self.reader.corrupt_payload {
-            let shared = &self.claim.shared;
-            let id = self.claim.id;
-            let entry = shared.index.lock().unwrap().entries.remove(&id);
-            // Keep charging the file if cleanup fails. Do not match or protect it.
-            if let Some(entry) = entry
-                && shared.dir.remove_corrupt(id, &self.reader.file).is_ok()
-            {
-                let mut index = shared.index.lock().unwrap();
-                index.stats.entries -= 1;
-                index.stats.bytes -= entry.bytes;
-                index.stats.evictions += 1;
-            }
+            self.claim.invalidate(&self.reader.file);
         }
         result
     }

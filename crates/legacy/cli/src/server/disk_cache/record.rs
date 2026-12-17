@@ -246,6 +246,7 @@ impl Reader {
         mut file: File,
         master: &Id,
         id: Id,
+        wrong_length: impl FnOnce(&File, Header),
     ) -> io::Result<Self> {
         let cipher = Cipher::new(master, id)?;
         let mut envelope = [0; 40];
@@ -261,6 +262,9 @@ impl Reader {
         let header = Header::decode(plaintext);
         let len = header.metadata_len.checked_add(header.state_len).ok_or_else(invalid)?;
         if header.encoded_len(len)? != file.metadata()?.len() {
+            // The header authenticated and the stat succeeded. An I/O error
+            // alone must never cause the caller to remove the record.
+            wrong_length(&file, header);
             return Err(invalid());
         }
         Ok(Self {
