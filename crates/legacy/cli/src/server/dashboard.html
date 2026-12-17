@@ -173,8 +173,8 @@ nav a[aria-current]{border-color:currentColor}
   </div>
   <div class="grid tables">
     <section class="panel">
-      <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p></div><span class="muted" id="requestCount"></span></div>
-      <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Cache status</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
+      <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p><p class="muted" id="diskUsage"></p><p class="muted" id="diskActivity"></p></div><span class="muted" id="requestCount"></span></div>
+      <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Cache status</th><th>Source</th><th>Restore</th><th title="Request arrival to first output, including queue and restore">First token</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
       <p class="empty" id="noRequests">Chat requests will appear here.</p>
     </section>
     <section class="panel"><div class="head"><div><h2>Permission checks</h2><p class="muted" id="reviewer"></p></div>
@@ -361,6 +361,7 @@ function cardReading(metric, active, history) {
   };
 }
 
+const cacheSource = {ram:"RAM", disk:"Disk", fresh:"Fresh", failed_restore:"Failed restore"};
 const cacheStatus = {
   disabled:"Off", no_idle_match:"No idle match", history_changed:"History changed",
   matched:"History matched", token_mismatch:"Token mismatch", hit:"Hit"
@@ -403,13 +404,23 @@ function renderMetrics(d) {
   $("cacheUsage").textContent = d.cache
     ? `${number(d.cache.idle)} idle · ${number(d.cache.bytes/2**20,1)} of ${number(d.cache.budget/2**20)} MiB · ${number(d.cache.evictions)} evictions`
     : "";
+  const disk = d.disk;
+  $("diskUsage").textContent = disk.disabled_reason
+    ? "Disk off · "+disk.disabled_reason.replaceAll("_"," ")
+    : `Disk · ${number(disk.entries)} entries · ${number(disk.bytes/2**30,2)} of ${number(disk.limit/2**30)} GiB · ${number(disk.evictions)} evictions`;
+  $("diskActivity").textContent = disk.disabled_reason ? "" : [
+    number(disk.hits)+" hits", number(disk.misses)+" misses", number(disk.failures)+" failed restores",
+    number(disk.skipped)+" skipped writes", number(disk.outgoing_bytes/2**20,1)+" MiB in writer",
+    number(disk.read_ms,1)+" ms reading", number(disk.write_ms,1)+" ms writing"
+  ].join(" · ");
   $("requests").replaceChildren();
   const requests = [...d.history,...d.active].reverse();
   $("noRequests").hidden = requests.length > 0;
   $("requestCount").textContent = number(requests.length)+" shown";
   for (const s of requests) {
     const active = d.active.includes(s);
-    const tr = row($("requests"),s.id,[time(s.at),s.api,number(s.input),number(s.cached),cacheStatus[s.cache] ?? "—",number(s.output),
+    const tr = row($("requests"),s.id,[time(s.at),s.api,number(s.input),number(s.cached),cacheStatus[s.cache] ?? "—",
+      cacheSource[s.cache_source] ?? "—",number(s.restore_ms,1," ms"),number(s.arrival_to_first_token_ms,1," ms"),number(s.output),
       number(s.decode,1," tok/s"),active ? "Active" : number(s.seconds,2," s")]);
     if (active) tr.className = "running";
   }

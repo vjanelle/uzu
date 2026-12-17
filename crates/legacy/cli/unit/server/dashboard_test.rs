@@ -183,6 +183,7 @@ async fn dashboard_shell_is_static_and_metrics_require_the_server_key() {
     assert_eq!(response.headers().get_one("Cache-Control"), Some("no-store"));
     let body = response.into_json::<serde_json::Value>().await.unwrap();
     assert_eq!(body["model"], "private-model");
+    assert_eq!(body["disk"]["disabled_reason"], "off");
     assert_eq!(body["cache"], serde_json::json!({"idle":0,"budget":1024,"bytes":0,"evictions":0}));
     assert!(html.contains("Cache status"));
     assert_eq!(body["output_tokens_per_second"], 0.0);
@@ -280,4 +281,113 @@ async fn approvals_survive_review_eviction_and_keep_one_row_per_approved_call() 
     assert_eq!(older["approvals"], page["approvals"]);
     let fresh = Dashboard::new("test".into(), Some("Qwen".into()), false, false);
     assert_eq!(fresh.approvals.lock().unwrap().saved, 0);
+}
+
+#[test]
+fn disk_cache_metrics_report_only_confirmed_reuse_and_first_output() {
+    let dashboard = Dashboard::new("/CANARY/model".into(), None, true, false);
+    for (result, cached, expected) in [
+        (Ok(true), 84000, "disk"),
+        (Ok(true), 0, "failed_restore"),
+        (Err(std::io::Error::other("CANARY")), 0, "failed_restore"),
+        (Ok(false), 0, "fresh"),
+        (Ok(false), 84000, "ram"),
+    ] {
+        let mut turn = dashboard.queue(Api::Anthropic);
+        turn.started -= Duration::from_millis(10);
+        turn.queued = turn.started;
+        turn.activate();
+        turn.record_restore(result, Duration::from_millis(3));
+        let mut stats = ChatReplyStats {
+            tokens_count_input: Some(14),
+            tokens_count_input_cached: Some(cached),
+            tokens_count_output: Some(0),
+            time_to_first_token: Some(0.001),
+            ..Default::default()
+        };
+        turn.progress(&stats);
+        assert!(dashboard.snapshot().active[0].arrival_to_first_token_ms.is_none());
+        turn.started -= Duration::from_millis(7);
+        stats.tokens_count_output = Some(1);
+        turn.progress(&stats);
+        let first = dashboard.snapshot().active[0].arrival_to_first_token_ms.unwrap();
+        turn.started -= Duration::from_millis(50);
+        stats.tokens_count_output = Some(8);
+        turn.progress(&stats);
+        turn.finish(Some(&stats));
+        let data = dashboard.snapshot();
+        let sample = data.history.back().unwrap();
+        assert_eq!(serde_json::json!(sample.cache_source), expected);
+        assert_eq!(sample.ttft, Some(0.001));
+        let arrival_ms = sample.arrival_to_first_token_ms.unwrap();
+        let queue_ms = sample.queue_ms;
+        let restore_ms = sample.restore_ms.unwrap();
+        assert_eq!(arrival_ms, first);
+        assert!(queue_ms >= 10.);
+        assert_eq!(restore_ms, 3.);
+        let metrics_contain_canary = serde_json::to_string(&data).unwrap().contains("CANARY");
+        assert!(arrival_ms >= queue_ms + restore_ms && !metrics_contain_canary);
+        if expected == "disk" {
+            assert_eq!(sample.cached, Some(84000));
+            assert_eq!(sample.input, Some(84014));
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[rocket::async_test]
+async fn disk_cache_metrics_expose_storage_counts_without_private_data() {
+    use crate::server::disk_cache::{self, DiskStore, identity::Routing, worker::DiskCache};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(DiskStore::open_for_test(&temp.path().join("CANARY"), 1 << 20, [9; 32]).unwrap());
+    let routing = Routing::for_test(store.clone(), [3; 32], [4; 32]);
+    let dashboard = Dashboard::new("test".into(), None, true, false).with_disk(DiskMetrics {
+        startup_ms: Some(24.),
+        fingerprint_ms: Some(20.),
+        ..Default::default()
+    });
+    let client = Client::tracked(
+        rocket::build()
+            .manage(ServerKey::new(Some("CANARY".into())).unwrap())
+            .manage(dashboard)
+            .manage(ChatState {
+                disk: Some(DiskCache::new(store.clone(), 1024)),
+                routing: Some(Arc::new(routing)),
+                pool: crate::server::pool::Pool::with_cache(1, 0, 1024, |_| None, || panic!("unexpected inference"))
+                    .unwrap(),
+                supports_token_count: true,
+                thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
+                prefix_cache: true,
+            })
+            .mount("/", rocket::routes![metrics]),
+    )
+    .await
+    .unwrap();
+    // Update the real store after launch so a startup-only snapshot cannot pass.
+    let header = disk_cache::Header {
+        namespace: [42; 32],
+        visible: [43; 32],
+        complete: [44; 32],
+        state: [45; 32],
+        message_count: 2,
+        metadata_len: 6,
+        state_len: 6,
+    };
+    store.put(&header, 12, |out| out.write_all(b"CANARYCANARY")).unwrap();
+    let path = "/dashboard/metrics";
+    assert_eq!(client.get(path).dispatch().await.status(), Status::Unauthorized);
+    let response = client.get(path).header(Header::new("x-api-key", "CANARY")).dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let body = response.into_json::<serde_json::Value>().await.unwrap();
+    assert!(!body.to_string().contains("CANARY"));
+    let disk = &body["disk"];
+    assert!(disk["disabled_reason"].is_null());
+    assert_eq!(disk["limit"], 1 << 20);
+    assert_eq!(disk["entries"], 1);
+    assert!(disk["bytes"].as_u64().unwrap() > 12);
+    assert_eq!(disk["startup_ms"], 24.);
+    assert_eq!(disk["fingerprint_ms"], 20.);
+    assert_eq!(disk["outgoing_bytes"], 0);
+    assert_eq!(disk["hits"], 0);
 }

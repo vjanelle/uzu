@@ -149,7 +149,7 @@ pub async fn messages(
     };
     let stream = input.stream;
     let mut reviewer = reviewer.inner().clone();
-    let turn = dashboard.queue(Api::Anthropic);
+    let turn = dashboard.queue_at(Api::Anthropic, info.arrived);
     let prefix_cache = chat.prefix_cache;
     let routing = chat.routing.clone();
     // Establish the branch before spawning. Task scheduling can reorder turns.
@@ -182,7 +182,7 @@ pub async fn messages(
         tokio::select! {
             biased;
             () = output.sender.closed() => return,
-            _ = slot.restore(&input.messages, input.session.as_deref()) => (),
+            () = turn.restore(&mut slot, &input.messages, input.session.as_deref()) => (),
         }
         let slot = Arc::new(slot);
         if let Some(reviewer) = &mut reviewer {

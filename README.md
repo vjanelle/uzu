@@ -121,6 +121,49 @@ More active chats can increase total throughput and reduce the rate for each cha
 
 These limits do not apply to dedicated decision servers.
 
+### Encrypted disk cache
+
+Disk caching is off by default. Set `--prefix-cache-disk-gib` to a positive whole number to enable it.
+Use a local Qwen4-35B-A3B-M model with the bundled DFlash draft on macOS Metal.
+
+```bash
+mirai server --model "$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M" \
+    --max-parallel 5 --queue-depth 32 --prefix-cache-mib 8192 --prefix-cache-disk-gib 32
+```
+
+The server hashes the model files before it accepts requests. This can increase startup time.
+It checks RAM first, then disk. If a record is busy or fails validation, the server can process the original input again.
+Use the same API and server credential after restart. A shared credential gives clients access to the same cache.
+Without a credential, the server permits disk reuse only on loopback. A Claude session ID cannot authenticate a user.
+
+Send the complete saved conversation and at least one new message. Include the same tool declarations.
+With a Claude session ID, use the same ID and message order. The client can omit prior assistant reasoning.
+Without an ID, include all reasoning, tool IDs, typed arguments and result links exactly as returned.
+If the client cannot supply the complete history, the server can miss the cache.
+
+* The server saves completed text and tool turns on RAM eviction and clean shutdown.
+  It excludes images, audio, incomplete turns and permission reviews. A crash can lose recent turns.
+* One writer and one reader can operate at the same time. Busy workers skip saves or restores.
+  During operation the writer can hold up to 2 GiB of additional state, limited by the RAM budget.
+  A clean shutdown allows up to 30 seconds for saves after active work ends.
+* The disk budget covers all models. The server keeps at most 4096 records and reserves 5 GiB of free space.
+  It removes the least recently used available records first.
+* Set `--prefix-cache-disk-gib 0` to disable disk reuse. Set `--prefix-cache-mib 0` or use `--no-prefix-cache` to disable both tiers.
+  These settings leave existing files in place.
+
+The encrypted files can contain sensitive messages, reasoning and tool results. Keep the directory private.
+The local macOS Keychain stores the encryption key. If the key or directory lock is unavailable, the server uses RAM only.
+If you lose the key, existing records cannot be recovered. The server does not replace the key while those records exist.
+To clear the cache, stop the server. Remove only `~/.cache/uzu/prefix-cache/`. Keep the model directories.
+
+To test restart latency from a source checkout, use a local model and the offline Cargo dependencies.
+The script runs test servers with temporary storage and a test key. It checks warm reads only.
+
+```bash
+export TEST_MODEL="$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M"
+python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL"
+```
+
 ### Live dashboard
 
 Open [the dashboard](http://127.0.0.1:8000/dashboard) after you start the chat server.
@@ -137,6 +180,12 @@ Use the arrow keys on the chart to inspect a request.
 The cache hit rate is the percentage of input tokens that the server reused for that request.
 **Recent requests** shows the idle session count, estimated memory use, budget, and eviction count.
 The count includes sessions that could not fit or whose size was unknown.
+**Source** shows fresh prefill, RAM reuse, disk reuse or a failed disk restore.
+**Restore** measures the disk attempt. **First token** measures time from request arrival to the first generated output.
+It includes input processing, queue time and any restore. The chart retains the model's separate time to first token.
+The `disk` object in `/dashboard/metrics` reports usage, limits, counts, writer memory and the reason for disabled storage.
+Read and write times accumulate since startup. Write time includes the state digest and the encrypted write.
+The startup and fingerprint times exclude model loading.
 
 | Cache status | Meaning |
 | --- | --- |

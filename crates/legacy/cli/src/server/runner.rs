@@ -164,6 +164,19 @@ pub async fn run_server(
         };
         let instance =
             engine.chat_instance(resolved.clone(), chat_config).await.context("Failed to load chat model")?;
+        let mut disk_metrics = dashboard::DiskMetrics {
+            limit: disk_limit,
+            disabled_reason: Some(if !prefix_cache {
+                "prefix_cache_disabled"
+            } else if disk_limit == 0 {
+                "off"
+            } else if !rocket.state::<ServerKey>().unwrap().permits_disk(address) {
+                "authentication_required"
+            } else {
+                "unsupported_model_or_checkpoint"
+            }),
+            ..Default::default()
+        };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let routing = if disk_limit == 0 {
             None
@@ -180,19 +193,31 @@ pub async fn run_server(
                 let store = DiskStore::open(&root, disk_limit)?;
                 #[cfg(test)]
                 let store = DiskStore::open_for_test(&root, disk_limit, [123; 32])?;
-                Routing::new(&instance, &key, address, Arc::new(store), &guard)
+                let hash = std::time::Instant::now();
+                let routing = Routing::new(&instance, &key, address, Arc::new(store), &guard)?;
+                Ok::<_, std::io::Error>((routing, hash.elapsed()))
             })
             .await;
+            disk_metrics.startup_ms = Some(start.elapsed().as_secs_f64() * 1000.);
             match result {
-                Ok(Ok(routing)) => {
+                Ok(Ok((routing, elapsed))) => {
+                    disk_metrics.disabled_reason = None;
+                    disk_metrics.fingerprint_ms = Some(elapsed.as_secs_f64() * 1000.);
                     tracing::info!(startup_ms = start.elapsed().as_millis(), "Disk prefix cache enabled");
                     Some(Arc::new(routing))
                 },
                 Ok(Err(e)) => {
+                    disk_metrics.disabled_reason = Some(match e.kind() {
+                        std::io::ErrorKind::PermissionDenied => "key_or_permissions",
+                        std::io::ErrorKind::WouldBlock => "cache_locked",
+                        std::io::ErrorKind::InvalidData => "invalid_data",
+                        _ => "storage_or_fingerprint",
+                    });
                     tracing::warn!(reason = ?e.kind(), "Disk prefix cache disabled");
                     None
                 },
                 Err(_) => {
+                    disk_metrics.disabled_reason = Some("startup_worker");
                     tracing::warn!("Disk prefix cache disabled after startup worker failure");
                     None
                 },
@@ -284,7 +309,9 @@ pub async fn run_server(
             prefix_cache,
         };
         let rocket = rocket
-            .manage(Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy))
+            .manage(
+                Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy).with_disk(disk_metrics),
+            )
             .manage(reviewer)
             .manage(search_provider)
             .manage(state)
@@ -355,6 +382,8 @@ pub async fn run_server(
             tracing::info!(
                 written = stats.written,
                 unchanged = stats.unchanged,
+                bytes_written = stats.bytes_written,
+                write_ms = stats.write_time.as_millis(),
                 skipped = stats.skipped,
                 "Disk prefix cache stopped"
             );

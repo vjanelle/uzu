@@ -84,6 +84,28 @@ pub fn metrics(
     if chat.supports_token_count && chat.prefix_cache {
         snapshot.cache = Some(chat.pool.cache_stats());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let (Some(disk), Some(routing)) = (&chat.disk, &chat.routing) {
+        let storage = routing.store.stats();
+        let worker = disk.stats();
+        snapshot.disk = DiskMetrics {
+            bytes: storage.bytes,
+            limit: storage.limit,
+            entries: storage.entries,
+            evictions: storage.evictions,
+            hits: worker.hits,
+            misses: worker.misses,
+            failures: worker.failures,
+            skipped: worker.skipped,
+            unchanged: worker.unchanged,
+            written: worker.written,
+            bytes_written: worker.bytes_written,
+            outgoing_bytes: worker.outgoing_bytes,
+            read_ms: ms(worker.read_time),
+            write_ms: ms(worker.write_time),
+            ..snapshot.disk
+        };
+    }
     Metrics(Json(snapshot), Header::new("Cache-Control", "no-store"))
 }
 
@@ -104,8 +126,37 @@ pub(super) enum CacheStatus {
     Hit,
 }
 
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(super) struct DiskMetrics {
+    pub disabled_reason: Option<&'static str>,
+    pub startup_ms: Option<f64>,
+    pub fingerprint_ms: Option<f64>,
+    pub limit: u64,
+    pub bytes: u64,
+    pub entries: usize,
+    pub evictions: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub failures: u64,
+    pub skipped: u64,
+    pub unchanged: u64,
+    pub written: u64,
+    pub bytes_written: u64,
+    pub outgoing_bytes: usize,
+    pub read_ms: f64,
+    pub write_ms: f64,
+}
+
 #[derive(Clone, Serialize)]
 struct Sample {
+    cache_source: Option<&'static str>,
+    queue_ms: f64,
+    restore_ms: Option<f64>,
+    arrival_to_first_token_ms: Option<f64>,
     cache: Option<CacheStatus>,
     id: usize,
     api: Api,
@@ -143,6 +194,7 @@ pub(super) struct Review {
 
 #[derive(Clone, Serialize, Default)]
 struct Snapshot {
+    disk: DiskMetrics,
     cache: Option<CacheStats>,
     model: String,
     reviewer: Option<String>,
@@ -262,7 +314,24 @@ pub struct Dashboard {
     approvals: Arc<Mutex<ApprovalHistory>>,
 }
 
+fn display_name(name: String) -> String {
+    let path = std::path::Path::new(&name);
+    if path.is_absolute() {
+        path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    } else {
+        name
+    }
+}
+
 impl Dashboard {
+    pub(super) fn with_disk(
+        self,
+        disk: DiskMetrics,
+    ) -> Self {
+        self.lock().disk = disk;
+        self
+    }
+
     pub fn new(
         model: String,
         reviewer: Option<String>,
@@ -271,8 +340,12 @@ impl Dashboard {
     ) -> Self {
         Self {
             metrics: Arc::new(Mutex::new(Snapshot {
-                model,
-                reviewer,
+                disk: DiskMetrics {
+                    disabled_reason: Some("off"),
+                    ..Default::default()
+                },
+                model: display_name(model),
+                reviewer: reviewer.map(display_name),
                 prefix_cache,
                 measure_energy,
                 started: now(),
@@ -298,9 +371,18 @@ impl Dashboard {
         snapshot
     }
 
+    #[cfg(test)]
     pub fn queue(
         &self,
         api: Api,
+    ) -> Turn {
+        self.queue_at(api, Instant::now())
+    }
+
+    pub fn queue_at(
+        &self,
+        api: Api,
+        started: Instant,
     ) -> Turn {
         let mut data = self.lock();
         data.queued += 1;
@@ -310,7 +392,12 @@ impl Dashboard {
             dashboard: self.clone(),
             id: data.next_id,
             api,
-            started: Instant::now(),
+            started,
+            queued: Instant::now(),
+            queue_ms: 0.,
+            restore_ms: None,
+            restored: None,
+            arrival_to_first_token_ms: None,
             last_update: None,
             counted_output: 0,
             phase: Phase::Queued,
@@ -331,6 +418,11 @@ pub struct Turn {
     id: usize,
     api: Api,
     started: Instant,
+    queued: Instant,
+    queue_ms: f64,
+    restore_ms: Option<f64>,
+    restored: Option<bool>,
+    arrival_to_first_token_ms: Option<f64>,
     last_update: Option<Instant>,
     counted_output: u32,
     phase: Phase,
@@ -341,11 +433,34 @@ impl Turn {
         self.started.elapsed().as_secs_f64()
     }
 
+    pub(super) fn record_restore(
+        &mut self,
+        result: std::io::Result<bool>,
+        elapsed: Duration,
+    ) {
+        self.restore_ms = Some(ms(elapsed));
+        self.restored = match result {
+            Ok(true) => Some(true),
+            Err(_) => Some(false),
+            Ok(false) => None,
+        };
+    }
+
     fn sample(
         &self,
         stats: &ChatReplyStats,
     ) -> Sample {
         Sample {
+            cache_source: match (self.restored, stats.tokens_count_input_cached) {
+                (Some(false), _) | (Some(true), Some(0)) => Some("failed_restore"),
+                (_, Some(0)) => Some("fresh"),
+                (Some(true), Some(_)) => Some("disk"),
+                (_, Some(_)) => Some("ram"),
+                (_, None) => None,
+            },
+            queue_ms: self.queue_ms,
+            restore_ms: self.restore_ms,
+            arrival_to_first_token_ms: self.arrival_to_first_token_ms,
             // A matching transcript can still fail token or image validation.
             cache: match (self.cache, stats.tokens_count_input_cached) {
                 (_, Some(n)) if n > 0 => Some(CacheStatus::Hit),
@@ -371,6 +486,7 @@ impl Turn {
     }
 
     pub fn activate(&mut self) {
+        self.queue_ms = ms(self.queued.elapsed());
         let mut data = self.dashboard.lock();
         data.queued -= 1;
         data.active.push(self.sample(&ChatReplyStats::default()));
@@ -385,7 +501,12 @@ impl Turn {
         if let Some(total) = stats.tokens_count_output
             && total > self.counted_output
         {
-            self.dashboard.output().add(Instant::now(), total - self.counted_output);
+            let at = Instant::now();
+            if self.arrival_to_first_token_ms.is_none() {
+                self.arrival_to_first_token_ms = Some(ms(at.duration_since(self.started)));
+                self.last_update = None;
+            }
+            self.dashboard.output().add(at, total - self.counted_output);
             self.counted_output = total;
         }
     }

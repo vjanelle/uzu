@@ -878,7 +878,7 @@ async fn run_blocking(
             log.fail("client disconnected");
             return;
         },
-        _ = slot.restore(&messages, None) => (),
+        () = log.turn.restore(&mut slot, &messages, None) => (),
     }
     let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
@@ -1017,7 +1017,7 @@ async fn run_stream(
             log.fail("client disconnected");
             return;
         },
-        _ = slot.restore(&messages, None) => (),
+        () = log.turn.restore(&mut slot, &messages, None) => (),
     }
     let (session, input) = match slot.prepare_chat(messages, None, prefix_cache).await {
         Ok(input) => input,
@@ -1405,7 +1405,7 @@ pub async fn handle_chat_completions(
         invalid_echo,
     };
     let log = RequestLog::start(
-        dashboard.queue(Api::OpenAI),
+        dashboard.queue_at(Api::OpenAI, request_info.arrived),
         is_stream,
         request.messages.len(),
         request.tools.as_ref().map_or(0, Vec::len),

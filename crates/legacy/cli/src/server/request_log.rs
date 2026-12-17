@@ -1,6 +1,23 @@
-use uzu::types::session::chat::ChatReplyStats;
+use std::time::Instant;
 
-use super::dashboard::Turn;
+use uzu::types::session::chat::{ChatMessage, ChatReplyStats};
+
+use super::{dashboard::Turn, pool::Lease, state::ChatSlot};
+
+impl Turn {
+    pub(super) async fn restore(
+        &mut self,
+        slot: &mut Lease<ChatSlot>,
+        messages: &[ChatMessage],
+        session: Option<&str>,
+    ) {
+        let start = slot.disk_candidate().map(|_| Instant::now());
+        let result = slot.restore(messages, session).await;
+        if let Some(start) = start {
+            self.record_restore(result, start.elapsed());
+        }
+    }
+}
 
 /// Per-request tracing: one event when the request arrives, one when it ends,
 /// correlated by a short tag derived from the request id.

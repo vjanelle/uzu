@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rocket::{
     Request,
@@ -63,6 +63,7 @@ pub fn unauthorized() -> rocket::serde::json::Json<serde_json::Value> {
 }
 
 pub struct RequestInfo {
+    pub arrived: Instant,
     pub method: Method,
     pub uri: String,
     pub id: String,
@@ -75,9 +76,11 @@ impl RequestInfo {
         method: Method,
         uri: String,
     ) -> Self {
+        let arrived = Instant::now();
         let id = Uuid::new_v4().simple().to_string();
         let span = tracing::info_span!(parent: None, "request", request_id = &id[..8]);
         Self {
+            arrived,
             method,
             uri,
             id,
