@@ -181,6 +181,8 @@ assert!(arrival_ms >= queue_ms + restore_ms && !metrics_contain_canary);
 
 ## Verification record, 2026-12-17
 
+These measurements use commit `797eab73` after the final review fixes.
+
 The local Qwen4-35B-A3B-M Metal benchmark used synthetic requests and an isolated test key.
 The server used two permits. Each latency trial used one active chat with 84,069 input tokens.
 RAM and disk each reused 84,054 tokens. All replies matched at temperature zero.
@@ -188,17 +190,17 @@ The warm comparison used 12 GiB of idle RAM to prevent eviction during measureme
 
 | Source | Median time to first output | p95 |
 | --- | ---: | ---: |
-| Fresh prefill | 12,500 ms | 12,939 ms |
-| RAM | 140 ms | 140 ms |
-| Disk after restart, warm filesystem | 453 ms | 475 ms |
+| Fresh prefill | 12,504 ms | 12,729 ms |
+| RAM | 128 ms | 129 ms |
+| Disk after restart, warm filesystem | 437 ms | 469 ms |
 
-Each row has three trials. The p95 is the largest sample. The median disk restore took 418 ms within the 453 ms total.
-The model fingerprint took 14.6 to 15.0 seconds before the server accepted requests.
-A new 983,226,515-byte snapshot took 1.34 seconds to hash and save. New saves read the accepted state twice.
+Each row has three trials. The p95 is the largest sample. The median disk restore took 402 ms within the 437 ms total.
+The model fingerprint took 14.7 to 15.0 seconds before the server accepted requests.
+A new 983,226,643-byte snapshot took 1.40 seconds to hash and save. New saves read the accepted state twice.
 The writer held 1,333,641,896 bytes of state. Peak reported Metal allocation was 31,581,143,040 bytes.
-Peak child RSS was 4,844,847,104 bytes. The two memory measurements can overlap.
+Peak child RSS was 4,801,757,184 bytes. The two memory measurements can overlap.
 
-A separate 512-token request decoded at 373 tokens/s alone, 369 during a save and 347 during a restore.
+A separate 512-token request decoded at 362 tokens/s alone, 366 during a save and 352 during a restore.
 Each condition had one run. The measurements cover the whole decode, with partial overlap.
 The restart test also checked tool arguments, API token counts, forced eviction and a reduced disk limit.
 
@@ -206,4 +208,6 @@ The restart test also checked tool arguments, API token counts, forced eviction 
 - [ ] Verify production Keychain access on a dedicated test account.
 
 The test did not flush the system cache or modify the user Keychain.
-The 84k HTTP test compared replies and token counts. The Metal test compared greedy IDs and logits on a shorter input.
+The 84k HTTP test compared replies and token counts. A separate Metal test used a prompt of 84,003 tokens.
+It confirmed byte equality after restore and matching greedy IDs for two more turns.
+Mean KL divergence was 0.000015 nats. Maximum KL divergence was 0.000036 nats.
