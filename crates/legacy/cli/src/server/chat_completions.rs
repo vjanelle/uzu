@@ -36,10 +36,10 @@ use crate::{
             reply_tool_calls, to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
         },
         content_part::{OaiContentPart, deserialize_message_content},
-        dashboard::{Api, Dashboard},
+        dashboard::{Api, CacheStatus, Dashboard},
         disk_cache::identity::Routing,
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
-        pool::{Pool, Reservation},
+        pool::{Lease, Pool, Reservation},
         request_info::RequestInfo,
         request_log::RequestLog,
         state::{ChatSlot, response_bytes},
@@ -828,9 +828,28 @@ pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
     while stream.next().await.is_some() {}
 }
 
-async fn run_blocking(
-    reservation: Reservation<ChatSlot>,
+struct OpenAIReservation {
+    admission: Reservation<ChatSlot>,
     routing: Option<Arc<Routing>>,
+    invalid_echo: bool,
+}
+
+impl OpenAIReservation {
+    async fn lease(
+        self,
+        messages: &[ChatMessage],
+        prefix_cache: bool,
+    ) -> (Lease<ChatSlot>, CacheStatus) {
+        let admission = self.admission.await;
+        if self.invalid_echo {
+            return (admission.uncached(), CacheStatus::Disabled);
+        }
+        admission.route(messages, None, prefix_cache, Api::OpenAI, self.routing.as_deref())
+    }
+}
+
+async fn run_blocking(
+    reservation: OpenAIReservation,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -847,7 +866,7 @@ async fn run_blocking(
             log.fail("client disconnected");
             return;
         },
-        admission = reservation => admission.route(&messages, None, prefix_cache, Api::OpenAI, routing.as_deref()),
+        slot = reservation.lease(&messages, prefix_cache) => slot,
     };
     log.turn.cache = Some(cache);
     log.turn.activate();
@@ -960,8 +979,7 @@ async fn run_blocking(
 }
 
 async fn run_stream(
-    reservation: Reservation<ChatSlot>,
-    routing: Option<Arc<Routing>>,
+    reservation: OpenAIReservation,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -978,7 +996,7 @@ async fn run_stream(
             log.fail("client disconnected");
             return;
         },
-        admission = reservation => admission.route(&messages, None, prefix_cache, Api::OpenAI, routing.as_deref()),
+        slot = reservation.lease(&messages, prefix_cache) => slot,
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     log.turn.cache = Some(cache);
@@ -1338,6 +1356,12 @@ pub async fn handle_chat_completions(
             return invalid_request_response("response_format", error.code(), error.message());
         },
     };
+    // Inference accepts repaired or double-encoded arguments. Persistent
+    // matching must use the original argument type before normalization.
+    let invalid_echo = chat.routing.is_some()
+        && request.messages.iter().flat_map(|message| message.tool_calls.iter().flatten()).any(|call| {
+            !serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok_and(|value| value.is_object())
+        });
     let messages = match build_messages(&request, chat.thinking_support) {
         Ok(messages) => messages,
         Err(error) => {
@@ -1357,6 +1381,11 @@ pub async fn handle_chat_completions(
         ));
     };
 
+    let reservation = OpenAIReservation {
+        admission: reservation,
+        routing: chat.routing.clone(),
+        invalid_echo,
+    };
     let log = RequestLog::start(
         dashboard.queue(Api::OpenAI),
         is_stream,
@@ -1376,7 +1405,6 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_stream(
                 reservation,
-                chat.routing.clone(),
                 messages,
                 config,
                 id,
@@ -1396,7 +1424,6 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_blocking(
                 reservation,
-                chat.routing.clone(),
                 messages,
                 config,
                 id,

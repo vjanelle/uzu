@@ -40,6 +40,7 @@ pub(super) struct Admission<T> {
 pub(super) struct Lease<T> {
     admission: Admission<T>,
     value: Option<T>,
+    retain: bool,
 }
 
 impl<T: Send + 'static> Pool<T> {
@@ -112,6 +113,13 @@ impl<T: Send + 'static> Pool<T> {
 }
 
 impl<T> Admission<T> {
+    // Isolate requests whose normalized history cannot identify a cache entry.
+    pub fn uncached(self) -> Lease<T> {
+        let mut lease = self.select(|_| None);
+        lease.retain = false;
+        lease
+    }
+
     pub fn any(self) -> Lease<T> {
         self.lease(|_| Some(()))
     }
@@ -144,6 +152,7 @@ impl<T> Admission<T> {
         Lease {
             admission: self,
             value: Some(value),
+            retain: true,
         }
     }
 }
@@ -159,6 +168,9 @@ impl<T> Drop for Lease<T> {
     fn drop(&mut self) {
         // Publish the session before the active permit wakes the next waiter.
         let value = self.value.take().unwrap();
+        if !self.retain {
+            return;
+        }
         let pool = &self.admission.pool;
         let weight = (pool.prepare)(&value);
         if weight == Some(0) {

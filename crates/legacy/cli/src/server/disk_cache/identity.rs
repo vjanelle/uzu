@@ -58,47 +58,120 @@ fn field(
     hash.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
 }
 
-// A checkout record verifies file sizes only. Hash the contents of each loaded artifact.
-pub(super) fn fingerprint(
-    root: &Path,
-    layout: &[u8],
-) -> io::Result<Digest> {
-    let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX01 UZUC-1 UZUM-1 history-1");
-    field(&mut hash, layout);
-    for name in [
-        "config.json",
-        "tokenizer.json",
-        "encoding.json",
-        "model.safetensors",
-        "speculator/config.json",
-        "speculator/model.safetensors",
-        "speculator/shapes.json",
-    ] {
-        let file = match File::open(root.join(name)) {
-            Ok(file) => file,
-            // Registry models can supply encoding in the resolved model. An
-            // explicit draft shape can replace shapes.json. Both are in layout.
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && matches!(name, "encoding.json" | "speculator/shapes.json") =>
-            {
-                continue;
-            },
-            Err(e) => return Err(e),
-        };
-        let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        field(&mut hash, name.as_bytes());
-        hash.update(&before.len().to_le_bytes());
-        hash.update_reader(&file)?;
-        let after = file.metadata()?;
-        if before.len() != after.len() || before.modified()? != after.modified()? {
-            return Err(io::ErrorKind::InvalidData.into());
+const ARTIFACTS: &[&str] = &[
+    "config.json",
+    "tokenizer.json",
+    "encoding.json",
+    "model.safetensors",
+    "speculator/config.json",
+    "speculator/model.safetensors",
+    "speculator/shapes.json",
+];
+
+// Check both file identity and Unix change time. Length and modification
+// time alone cannot detect a replacement that preserves timestamps.
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+
+#[cfg(unix)]
+impl From<std::fs::Metadata> for Stamp {
+    fn from(meta: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
         }
     }
-    Ok(*hash.finalize().as_bytes())
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+pub struct ArtifactGuard(BTreeMap<&'static str, Option<Stamp>>);
+
+#[cfg(unix)]
+impl ArtifactGuard {
+    /// Capture before loading the instance. Directory changes also invalidate
+    /// the guard if a file is replaced and put back during the load.
+    pub fn capture(root: &Path) -> io::Result<Self> {
+        let mut stamps = BTreeMap::new();
+        for name in ["", "speculator"].into_iter().chain(ARTIFACTS.iter().copied()) {
+            let stamp = match std::fs::metadata(root.join(name)) {
+                Ok(meta) => Some(meta.into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            stamps.insert(name, stamp);
+        }
+        Ok(Self(stamps))
+    }
+
+    fn check(
+        &self,
+        root: &Path,
+    ) -> io::Result<()> {
+        if Self::capture(root)? != *self {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn fingerprint(
+        &self,
+        root: &Path,
+        layout: &[u8],
+    ) -> io::Result<Digest> {
+        self.check(root)?;
+        // A checkout record verifies only file lengths. Hash the contents.
+        let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX01 UZUC-1 UZUM-1 history-1");
+        field(&mut hash, layout);
+        for &name in ARTIFACTS {
+            let file = match File::open(root.join(name)) {
+                Ok(file) => file,
+                // Registry models can supply encoding in the resolved model. An
+                // explicit draft shape can replace shapes.json. Both are in layout.
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && self.0[name].is_none()
+                        && matches!(name, "encoding.json" | "speculator/shapes.json") =>
+                {
+                    continue;
+                },
+                Err(e) => return Err(e),
+            };
+            let before = file.metadata()?;
+            if !before.is_file() || Some(Stamp::from(before.clone())) != self.0[name] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            field(&mut hash, name.as_bytes());
+            hash.update(&before.len().to_le_bytes());
+            hash.update_reader(&file)?;
+            if Some(Stamp::from(file.metadata()?)) != self.0[name] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        self.check(root)?;
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    fn model_key(
+        &self,
+        instance: &ChatInstance,
+        lookup_key: &Digest,
+    ) -> io::Result<Digest> {
+        let layout = layout(instance).ok_or(io::ErrorKind::Unsupported)?;
+        let digest = self.fingerprint(Path::new(&instance.reference()), &layout)?;
+        Ok(*blake3::keyed_hash(lookup_key, &digest).as_bytes())
+    }
 }
 
 pub(super) fn scope(
@@ -113,44 +186,53 @@ pub(super) fn scope(
     *blake3::keyed_hash(&server_key.cache_domain(model_key), label).as_bytes()
 }
 
-fn model_key(
-    instance: &ChatInstance,
-    lookup_key: &Digest,
-) -> io::Result<Digest> {
-    let layout = layout(instance).ok_or(io::ErrorKind::Unsupported)?;
-    let digest = fingerprint(Path::new(&instance.reference()), &layout)?;
-    Ok(*blake3::keyed_hash(lookup_key, &digest).as_bytes())
-}
-
+// Single-API fixtures have no model load. Production must use Routing::new
+// with the pre-load guard for both namespaces.
+#[cfg(all(test, unix))]
 pub fn namespace(
     instance: &ChatInstance,
     server_key: &ServerKey,
     api: Api,
     lookup_key: &[u8; 32],
 ) -> io::Result<[u8; 32]> {
-    Ok(scope(&model_key(instance, lookup_key)?, server_key, api))
+    let guard = ArtifactGuard::capture(Path::new(&instance.reference()))?;
+    Ok(scope(&guard.model_key(instance, lookup_key)?, server_key, api))
 }
 
 pub struct Routing {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub store: Arc<super::DiskStore>,
-    pub(in crate::server) openai: Digest,
-    pub(in crate::server) anthropic: Digest,
+    openai: Digest,
+    anthropic: Digest,
 }
 
 impl Routing {
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub fn for_test(
+        store: Arc<super::DiskStore>,
+        openai: Digest,
+        anthropic: Digest,
+    ) -> Self {
+        Self {
+            store,
+            openai,
+            anthropic,
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn new(
         instance: &ChatInstance,
         server_key: &ServerKey,
         address: IpAddr,
         store: Arc<super::DiskStore>,
+        before_load: &ArtifactGuard,
     ) -> io::Result<Self> {
         if !server_key.permits_disk(address) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // The two APIs share a single pass over the weights.
-        let key = model_key(instance, store.lookup_key())?;
+        let key = before_load.model_key(instance, store.lookup_key())?;
         Ok(Self {
             store,
             openai: scope(&key, server_key, Api::OpenAI),

@@ -534,11 +534,11 @@ mod isolation {
         use crate::server::disk_cache::{DiskStore, identity::Routing};
         use shoji::types::basic::ToolCall;
         let temp = tempfile::tempdir().unwrap();
-        let routing = Arc::new(Routing {
-            store: Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
-            openai: [1; 32],
-            anthropic: [2; 32],
-        });
+        let routing = Arc::new(Routing::for_test(
+            Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
+            [1; 32],
+            [2; 32],
+        ));
         for anthropic in [true, false] {
             for stream in [true, false] {
                 let pool = pool(1, 0).await;
@@ -618,6 +618,49 @@ mod isolation {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
+    async fn disk_cache_openai_rejects_normalized_echo_over_http() {
+        use crate::server::disk_cache::{DiskStore, identity::Routing};
+        let temp = tempfile::tempdir().unwrap();
+        let routing = Arc::new(Routing::for_test(
+            Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
+            [1; 32],
+            [2; 32],
+        ));
+        let path = "/v1/chat/completions";
+        for stream in [false, true] {
+            let pool = pool(1, 0).await;
+            let client = client_with_routes(pool.clone(), None, true, Some(routing.clone())).await;
+            let mut body = json!({"model":"local","messages":[{"role":"user","content":"call"}],
+                "tools":[{"type":"function","function":{"name":"read",
+                    "parameters":{"type":"object","properties":{"limit":{"type":"integer"}}}}}],
+                "max_tokens":32});
+            let reply = client.post(path).json(&body).dispatch().await.into_json::<Value>().await.unwrap();
+            let assistant = &reply["choices"][0]["message"];
+            let call = &assistant["tool_calls"][0];
+            let arguments = call["function"]["arguments"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), json!({"limit":5}));
+            let first = pool.reserve().unwrap().await;
+            let marker = first.review.clone();
+            assert!(first.saved_history().is_some());
+            drop(first);
+            body["stream"] = json!(stream);
+            body["messages"] = json!([{"role":"user","content":"call"},assistant,
+                {"role":"tool","tool_call_id":call["id"],"content":"ok"}]);
+            for malformed in [serde_json::to_string(arguments).unwrap(), " ".into(), "[]".into(), "{bad".into()] {
+                body["messages"][1]["tool_calls"][0]["function"]["arguments"] = json!(malformed);
+                let response = client.post(path).json(&body).dispatch().await;
+                assert_eq!(response.status(), Status::Ok);
+                let payload = response.into_string().await.unwrap();
+                assert!(!payload.contains("error"));
+                let latest = pool.reserve().unwrap().await;
+                assert!(Arc::ptr_eq(&marker, &latest.review), "malformed echo consumed the cached session");
+                assert_eq!(latest.session().await.unwrap().messages().await.len(), 3);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
     async fn disk_cache_admission_checks_both_indexes_before_reuse() {
         use crate::server::{
             dashboard::{Api, CacheStatus},
@@ -634,12 +677,9 @@ mod isolation {
         let address = "127.0.0.1".parse().unwrap();
         assert!(!identity::eligible(&backend, &key, address));
         assert!(identity::namespace(&backend, &key, Api::OpenAI, store.lookup_key()).is_err());
-        assert!(Routing::new(&backend, &key, address, store.clone()).is_err());
-        let routing = Routing {
-            store: store.clone(),
-            openai: [1; 32],
-            anthropic: [2; 32],
-        };
+        let guard = identity::ArtifactGuard::capture(root.path()).unwrap();
+        assert!(Routing::new(&backend, &key, address, store.clone(), &guard).is_err());
+        let routing = Routing::for_test(store.clone(), [1; 32], [2; 32]);
         let chat_pool = Pool::with_cache(1, 0, 3, |_| Some(1), move || ChatSlot::new(backend.clone(), false)).unwrap();
         let id = Some("same session");
         let route = async |messages: &[ChatMessage]| {

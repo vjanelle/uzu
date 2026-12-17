@@ -447,7 +447,7 @@ fn disk_cache_skips_authenticated_header_without_metadata() {
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
 
-use super::identity::{Candidates, History, HistoryKey, fingerprint, scope};
+use super::identity::{ArtifactGuard, Candidates, History, HistoryKey, scope};
 use crate::server::{
     chat_tool_calls::{OaiFunctionCall, OaiToolCall, WireDeltas, tool_call_result_block},
     dashboard::Api,
@@ -578,6 +578,7 @@ fn disk_cache_anonymous_tool_echo() {
 
 #[test]
 fn disk_cache_local_content_and_layout() {
+    let fingerprint = |root: &Path, layout: &[u8]| ArtifactGuard::capture(root)?.fingerprint(root, layout);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::create_dir(root.join("speculator")).unwrap();
@@ -618,4 +619,35 @@ fn disk_cache_rejects_ambiguous_result_links() {
     let mut record = History::new(None);
     assert!(!record.matches_history(&incoming, None, &saved));
     assert!(!record.record(&saved, vec![call.clone(), call]));
+}
+
+#[test]
+fn disk_cache_rejects_replacement_between_load_and_fingerprint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("speculator")).unwrap();
+    let names = [
+        "config.json",
+        "tokenizer.json",
+        "model.safetensors",
+        "speculator/config.json",
+        "speculator/model.safetensors",
+        "encoding.json",
+        "speculator/shapes.json",
+    ];
+    for name in names {
+        fs::write(root.join(name), b"loaded!").unwrap();
+    }
+    for name in names {
+        let before = ArtifactGuard::capture(root).unwrap();
+        let loaded = before.fingerprint(root, b"layout").unwrap();
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"changed").unwrap();
+        fs::rename(replacement, root.join(name)).unwrap();
+        assert!(before.fingerprint(root, b"layout").is_err());
+        let after = ArtifactGuard::capture(root).unwrap();
+        assert!(after.fingerprint(root, b"layout").unwrap() != loaded);
+        fs::write(root.join(name), b"loaded!").unwrap();
+        assert!(after.fingerprint(root, b"layout").is_err());
+    }
 }
