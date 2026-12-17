@@ -116,7 +116,10 @@ On Metal, compatible chats can share feed-forward layers and the output projecti
 The engine groups up to 32 token rows, including speculative tokens. Each chat keeps its own attention cache and sampling state.
 For models that use speculative decoding and disk-based n-gram lookups, batching starts at three active decoders.
 With two decoders, each chat can process its own draft while the other reads data.
-The engine processes text prompts in chunks of up to 512 tokens. This lets other chats generate tokens between chunks.
+The engine processes text prompts in chunks of up to 512 tokens.
+On Metal, when another chat is decoding, long prompts take turns processing one prefix chunk at a time.
+After each chunk, the engine gives active decoders up to the time that chunk took, with a limit of 64 ms.
+This can increase the time to the first token for long prompts. Single-chunk prompts and priority reviews skip this wait.
 More active chats can increase total throughput and reduce the rate for each chat.
 
 These limits do not apply to dedicated decision servers.
@@ -227,17 +230,27 @@ Add `--measure-energy` to the server command to collect energy readings on suppo
 **Server metrics** shows the last 120 completed chat requests and 120 permission checks.
 The counters and history reset when the server restarts.
 With `--permission-model`, each check shows the verdict and review time. Decision models also report a probability.
-Open [Auto-approvals](http://127.0.0.1:8000/dashboard#auto-approvals) to see every tool call the server approved since startup.
-Each row shows the tool category, request number, time, decision, additional checks, and review duration.
-Only final `not_flagged` verdicts appear here. An approval does not confirm that the client ran the tool.
-Select **Older** or **Newer** to browse the history. Select **Latest** to follow new approvals.
+Open [Blocked](http://127.0.0.1:8000/dashboard#blocked) to see refused calls and checks that could not finish.
+**Refused** means a check flagged the call. **Unavailable** means the server could not give a verdict.
+The page distinguishes a queue timeout from a model timeout.
+Open [Auto-approvals](http://127.0.0.1:8000/dashboard#auto-approvals) to see every final `not_flagged` decision since startup.
+An approval does not confirm that the client ran the tool.
+Select **Older** or **Newer** to browse the history. Select **Latest** to follow new decisions.
 
-The server keeps approval summaries in a temporary SQLite database and discards them on restart.
-The dashboard excludes prompts, replies, tool arguments, and custom tool names.
+**Command privacy.** Set `MIRAI_SERVER_API_KEY` to enable command details.
+Anyone with the key can see command details from any address. Use secure transport for remote access.
+Keep the key private. Bash commands and model explanations can contain secrets.
+The dashboard shows up to 4,096 bytes of each Bash command and marks longer commands as truncated.
+
+- **Blocked** reads the local refusal log across server restarts. It shows saved commands and explanations when available.
+  Without a configured key or an open log, it shows blocked calls from the last 120 checks.
+- **Auto-approvals** stores summaries in a temporary SQLite database. With a server key, it also stores Bash command previews.
+  The server discards this history on restart. Without a configured key, the server returns summaries only.
+- **Server metrics** excludes command text. All views exclude request bodies, chat replies, custom tool names and other tool arguments.
 
 If you set `MIRAI_SERVER_API_KEY`, enter the key in the dashboard.
 The page keeps the key in memory until you reload or close the tab.
-The static page is public. The server checks the key on `GET /dashboard/metrics`, `GET /dashboard/approvals`, and all inference routes.
+The static page is public. The server checks the key on `GET /dashboard/metrics`, `GET /dashboard/blocked`, `GET /dashboard/approvals`, and all inference routes.
 
 ### Claude Code
 
@@ -302,6 +315,9 @@ The session, workspace, and last issued tool call must match. Mirai keeps up to 
 Generated summaries and tool results cannot authorize a new action. A new restriction or cancellation takes priority.
 The reviewer sees up to four recent outcomes and two refusals, including file paths, short commands and limited directory listings.
 It groups consecutive identical workspace snapshots and keeps the tool IDs and rules.
+A permission check keeps the active slot of its chat.
+When the reviewer shares the token model, ordinary chats yield before the next prompt chunk or decode pass.
+Reviews can run together. Work already on the GPU completes first. New chat requests keep their arrival order.
 A busy reviewer waits for its turn within the 15-second review deadline. A timeout cannot grant permission.
 Mirai returns `safeguard_results` by tool ID in the response or the final `message_delta.delta`.
 The chat reviewer can approve ordinary task-related writes and edits under `/tmp`, including subdirectories outside the project.
@@ -336,7 +352,8 @@ The server upgrades the database on startup. Earlier rows keep their summaries. 
 It stores the entire JSON request, including conversation history, file contents, images, and tool results.
 It also stores each refused tool call, the permission model input when available, and the verdict sent to the client.
 The existing `d3_state_json` column stores the review input for both model types. Chat verdicts leave `d3_safe` empty.
-HTTP headers stay out of SQLite. The dashboard and HTTP routes do not expose these payloads.
+HTTP headers stay out of SQLite. The authenticated dashboard can show the Bash command and verdict explanation.
+It excludes the full payload. Disabling payload logging does not remove earlier entries.
 On Unix, only the file owner can read or write the database.
 Mirai discards older payloads when their total size exceeds 512 MiB. It keeps the newest request intact.
 The server retains the summaries separately. A database error leaves the permission decision unchanged.
@@ -375,7 +392,8 @@ Mirai recognizes a literal `2>/dev/null` as a redirect that discards standard er
 For simple sequences of directory listings, Git status checks, one-line Git logs, and literal separators, Mirai identifies the scope as read-only workspace inspection.
 Every command and redirect must match. The permission model still checks the full request.
 In `echo 'ls | grep txt > report'`, the quoted text is one argument.
-The dashboard shows only the count and fixed descriptions. It excludes the tree, command text, and paths.
+The metrics page shows the count and fixed descriptions. The history pages can also show the Bash command.
+The dashboard excludes the syntax tree.
 
 The tree preserves simple options and common Git arguments. Mirai distinguishes Git cleanup previews from operations that can permanently delete files.
 The descriptions cover common operations such as deletion, permission changes, network transfers, and nested execution.

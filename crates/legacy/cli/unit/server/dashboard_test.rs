@@ -1,5 +1,4 @@
 use super::*;
-use crate::server::request_info::ServerKey;
 use rocket::{
     http::{Header, Status},
     local::asynchronous::Client,
@@ -83,7 +82,7 @@ fn tracks_queue_progress_and_review_even_when_another_turn_starts() {
     drop(second);
     assert_eq!(dashboard.snapshot().queued, 0);
     first.review(
-        "Edit",
+        &serde_json::json!({"name":"Edit"}),
         "flagged",
         "d3_flagged",
         Some(0.01),
@@ -144,7 +143,16 @@ fn history_is_bounded_and_missing_measurements_stay_unknown() {
     for _ in 0..LIMIT + 5 {
         let mut turn = d.queue(Api::OpenAI);
         turn.activate();
-        turn.review("Read", "unavailable", "d3_busy", None, GuardCheck::Disabled, Ok(None), None, Duration::ZERO);
+        turn.review(
+            &serde_json::json!({"name":"Read"}),
+            "unavailable",
+            "d3_busy",
+            None,
+            GuardCheck::Disabled,
+            Ok(None),
+            None,
+            Duration::ZERO,
+        );
         turn.finish(Some(&ChatReplyStats::default()));
     }
     let data = d.snapshot();
@@ -211,9 +219,18 @@ async fn approvals_survive_review_eviction_and_keep_one_row_per_approved_call() 
     assert_eq!(empty["approvals"], serde_json::json!([]));
 
     let turn = dashboard.queue(Api::Anthropic);
-    turn.review("CANARY_tool", "not_flagged", "approved", None, GuardCheck::Disabled, Ok(None), None, Duration::ZERO);
     turn.review(
-        "Bash",
+        &serde_json::json!({"name":"CANARY_tool"}),
+        "not_flagged",
+        "approved",
+        None,
+        GuardCheck::Disabled,
+        Ok(None),
+        None,
+        Duration::ZERO,
+    );
+    turn.review(
+        &serde_json::json!({"name":"Bash"}),
         "not_flagged",
         "gh_status_approved",
         None,
@@ -231,7 +248,7 @@ async fn approvals_survive_review_eviction_and_keep_one_row_per_approved_call() 
     );
     for _ in 0..LIMIT {
         turn.review(
-            "Read",
+            &serde_json::json!({"name":"Read"}),
             "flagged",
             "momonga_flagged",
             Some(0.999),
@@ -240,7 +257,16 @@ async fn approvals_survive_review_eviction_and_keep_one_row_per_approved_call() 
             None,
             Duration::ZERO,
         );
-        turn.review("Read", "unavailable", "d3_busy", None, GuardCheck::Disabled, Ok(None), None, Duration::ZERO);
+        turn.review(
+            &serde_json::json!({"name":"Read"}),
+            "unavailable",
+            "d3_busy",
+            None,
+            GuardCheck::Disabled,
+            Ok(None),
+            None,
+            Duration::ZERO,
+        );
     }
     assert!(dashboard.snapshot().reviews.iter().all(|r| r.outcome != "not_flagged"));
     let response = get(path.into()).await;
@@ -264,7 +290,7 @@ async fn approvals_survive_review_eviction_and_keep_one_row_per_approved_call() 
 
     for _ in 0..APPROVAL_PAGE_SIZE {
         turn.review(
-            "Edit",
+            &serde_json::json!({"name":"Edit"}),
             "not_flagged",
             "approved",
             Some(0.999),
@@ -392,4 +418,24 @@ async fn disk_cache_metrics_expose_storage_counts_without_private_data() {
     assert_eq!(disk["fingerprint_ms"], 20.);
     assert_eq!(disk["outgoing_bytes"], 0);
     assert_eq!(disk["hits"], 0);
+}
+
+#[test]
+fn command_previews_are_bounded_private_and_absent_from_metrics() {
+    let command = format!("{}🦀CANARY", "a".repeat(4095));
+    let preview = command_preview(&command);
+    assert_eq!(preview, format!("{}… [truncated]", "a".repeat(4095)));
+    let dashboard = Dashboard::new("test".into(), Some("judge".into()), false, false).with_history(true, None);
+    let turn = dashboard.queue(Api::Anthropic);
+    turn.review(
+        &serde_json::json!({"name":"Bash","input":{"command":"echo CANARY"}}),
+        "not_flagged",
+        "approved",
+        None,
+        GuardCheck::Disabled,
+        Ok(None),
+        None,
+        Duration::ZERO,
+    );
+    assert!(!serde_json::to_string(&dashboard.snapshot()).unwrap().contains("CANARY"));
 }

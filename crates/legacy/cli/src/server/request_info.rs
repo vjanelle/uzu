@@ -19,6 +19,10 @@ impl ServerKey {
         Ok(Self(key))
     }
 
+    pub(super) fn configured(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(super) fn permits_disk(
         &self,
         address: std::net::IpAddr,

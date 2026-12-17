@@ -1,4 +1,4 @@
-//! Keep sensitive request bodies local and separate from dashboard telemetry.
+//! Store sensitive request bodies locally. Project only the fields used by private dashboard history.
 use std::{
     fs,
     path::Path,
@@ -14,7 +14,7 @@ use super::review::{GuardCheck, Intent};
 use crate::server::dashboard::Review;
 
 #[derive(Clone)]
-pub(super) struct RefusalDb(Arc<Mutex<Connection>>);
+pub(in crate::server) struct RefusalDb(Arc<Mutex<Connection>>);
 
 pub(super) fn capture_enabled() -> bool {
     std::env::var("MIRAI_LOG_REFUSAL_PAYLOADS").as_deref() == Ok("1")
@@ -77,7 +77,62 @@ impl RefusalDb {
         Ok(Self(Arc::new(Mutex::new(db))))
     }
 
-    pub async fn record(
+    // Select only display fields. Never join the request body or return arbitrary tool inputs.
+    pub(in crate::server) fn page(
+        &self,
+        through: Option<i64>,
+        size: usize,
+    ) -> Result<Value> {
+        use crate::server::dashboard::command_preview;
+        use serde_json::json;
+
+        let mut db = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = db.transaction()?;
+        let (saved, newest): (i64, i64) =
+            tx.query_row("SELECT count(*), coalesce(max(id), 0) FROM refusals", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let end = through.filter(|n| *n > 0 && *n <= newest).unwrap_or(newest);
+        let mut query = tx.prepare(
+            "SELECT r.id, r.at_ms, r.request, r.tool, r.outcome, r.reason, r.d3_safe, r.review_ms,
+                    r.bash_commands, r.bash_effects, r.momonga_status, r.momonga_safe, r.momonga_reason,
+                    r.yannelli_risky, r.yannelli_needs_review, r.yannelli_error,
+                    CASE WHEN r.tool = 'Bash' AND json_type(d.tool_call_json, '$.input.command') = 'text'
+                         THEN substr(json_extract(d.tool_call_json, '$.input.command'), 1, 4097) END,
+                    substr(json_extract(d.verdict_json, '$.explanation'), 1, 1024)
+             FROM refusals r LEFT JOIN refusal_details d ON d.refusal_id = r.id
+             WHERE r.id <= ? ORDER BY r.id DESC LIMIT ?",
+        )?;
+        let rows = query.query_map([end, size as i64 + 1], |r| {
+            let text = |i: usize| r.get::<_, Option<String>>(i);
+            let number = |i: usize| r.get::<_, Option<f64>>(i);
+            let effects = text(9)?.unwrap_or_default();
+            let effects: Vec<_> = effects.split(", ").filter(|s| !s.is_empty()).collect();
+            let risk = number(13)?;
+            let needs_review = number(14)?;
+            let commands = r.get::<_, Option<i64>>(8)?;
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)?, "request": r.get::<_, i64>(2)?,
+                "tool": text(3)?, "outcome": text(4)?, "reason": text(5)?, "score": number(6)?, "ms": number(7)?,
+                "bash": commands.map(|count| json!({"commands":count,"effects":effects})),
+                "momonga": {"status":text(10)?, "value":number(11)?.map(Value::from).or(text(12)?.map(Value::from))},
+                "command_risk": risk.zip(needs_review).map(|(r,n)| json!({"risky":r,"needs_review":n})),
+                "risk_error":text(15)?, "command":text(16)?.as_deref().map(command_preview), "explanation":text(17)?
+            }))
+        })?;
+        let mut blocked = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let older = blocked.get(size).and_then(|row| row["id"].as_i64());
+        blocked.truncate(size);
+        let newer: Option<i64> = tx.query_row(
+            "SELECT max(id) FROM (SELECT id FROM refusals WHERE id > ? ORDER BY id LIMIT ?)",
+            [end, size as i64],
+            |r| r.get(0),
+        )?;
+        Ok(json!({"blocked":blocked, "saved":saved, "newest":newest, "through":end, "page_size":size,
+                  "older":older, "newer":newer, "details":true}))
+    }
+
+    pub(super) async fn record(
         &self,
         request_json: Option<String>,
         intent: Option<&Intent>,

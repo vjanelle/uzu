@@ -9,7 +9,7 @@ use std::{
 use serde::Serialize;
 use tree_sitter::{Node, ParseOptions, Parser};
 
-// Only fixed descriptions and a count can leave the reviewer for the dashboard.
+// Keep the metrics summary free of command text. Private history handles command previews separately.
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Summary {
     pub commands: usize,

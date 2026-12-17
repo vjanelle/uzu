@@ -71,6 +71,7 @@ pub async fn run_server(
         Err(error) => return Err(error.into()),
     };
     let server_key = ServerKey::new(key)?;
+    let capture_commands = server_key.configured();
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -335,7 +336,9 @@ pub async fn run_server(
         };
         let rocket = rocket
             .manage(
-                Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy).with_disk(disk_metrics),
+                Dashboard::new(model_name.clone(), reviewer_name, prefix_cache, measure_energy)
+                    .with_disk(disk_metrics)
+                    .with_history(capture_commands, reviewer.as_ref().and_then(|r| r.refusals.clone())),
             )
             .manage(reviewer)
             .manage(search_provider)
@@ -347,7 +350,8 @@ pub async fn run_server(
                     handle_models,
                     dashboard::page,
                     dashboard::metrics,
-                    dashboard::approvals
+                    dashboard::approvals,
+                    dashboard::blocked
                 ],
             )
             .mount(

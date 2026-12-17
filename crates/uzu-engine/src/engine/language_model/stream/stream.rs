@@ -10,8 +10,8 @@ use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vis
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, CpuBuffer,
-        DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+        CpuBuffer, DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
         capture_matcher::{CAPTURE_MATCHER, CaptureMatcherSpan},
         gpu_types::trie::TrieNode as TrieNodeGpu,
         kernel::ContextRingUpdateKernel,
@@ -55,6 +55,39 @@ struct StreamEnqueuer<'a, B: Backend> {
     propose_trie: bool,
     batch_pool: Option<Arc<B::AllocationPool>>,
     registration: Option<Registration<'a>>,
+    schedule: Schedule<'a>,
+}
+
+// Priority streams can run together. Ordinary streams pass the gate before
+// each chunk or decode pass, never while a shared batch depends on them.
+// A waiting writer gets a turn before another group of readers can start.
+enum Schedule<'a> {
+    Unscheduled,
+    Ordinary(&'a async_lock::RwLock<()>),
+    Priority {
+        _guard: async_lock::RwLockReadGuard<'a, ()>,
+    },
+}
+
+impl<'a> Schedule<'a> {
+    async fn enter(
+        gate: &'a async_lock::RwLock<()>,
+        priority: bool,
+    ) -> Self {
+        if priority {
+            Self::Priority {
+                _guard: gate.read().await,
+            }
+        } else {
+            Self::Ordinary(gate)
+        }
+    }
+
+    async fn checkpoint(&self) {
+        if let Self::Ordinary(gate) = self {
+            drop(gate.write().await);
+        }
+    }
 }
 
 enum GenerationJob<B: Backend> {
@@ -321,6 +354,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             metrics,
             propose_trie: true,
             registration: None,
+            schedule: Schedule::Unscheduled,
             batch_pool: None,
         })
     }
@@ -443,6 +477,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
 
         for step in prefix_steps {
+            #[cfg(backend = "metal")]
+            let turn = if matches!(self.schedule, Schedule::Ordinary(_))
+                && let Some(turn) = self.model.batcher.prefill_turn().await
+            {
+                // A review may have started while we waited for another prompt.
+                self.schedule.checkpoint().await;
+                if cancelled.is_some_and(|cancelled| cancelled()) {
+                    return Ok(None);
+                }
+                Some((turn, std::time::Instant::now()))
+            } else {
+                None
+            };
             match step {
                 LanguageModelInput::Tokens(chunk) => {
                     Self::prefill_tokens(
@@ -474,8 +521,15 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings.push(command_buffer.end_encoding().submit());
             if let Some(cancelled) = cancelled {
                 for pending in pendings.drain(..) {
-                    wait(pending.yield_while_waiting(), self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+                    wait(pending.yield_while_waiting(), self.options.timestamps.as_ref())
+                        .await
+                        .map_err(LanguageModelStreamError::Backend)?;
                 }
+                #[cfg(backend = "metal")]
+                if let Some((turn, started)) = turn {
+                    self.model.batcher.yield_to_decode(turn, started.elapsed()).await;
+                }
+                self.schedule.checkpoint().await;
                 if cancelled() {
                     return Ok(None);
                 }
@@ -1279,10 +1333,13 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         options: LanguageModelStreamOptions,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Option<Self>, LanguageModelStreamError<B>> {
+        let schedule = Schedule::enter(&model.priority, options.priority).await;
+        schedule.checkpoint().await;
         if cancelled() {
             return Ok(None);
         }
         let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
+        submitter.schedule = schedule;
         let Some(job) = submitter.prefill(input, Some(&cancelled)).await? else {
             return Ok(None);
         };
@@ -1320,6 +1377,10 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             return Ok(Some(token));
         }
 
+        self.submitter.schedule.checkpoint().await;
+        #[cfg(backend = "metal")]
+        let _pass = (B::NAME == "metal" && matches!(self.submitter.schedule, Schedule::Ordinary(_)))
+            .then(|| self.submitter.model.batcher.decode_pass());
         if let Some(job) = self.job.take() {
             let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
                 self.submitter.model_state.transformer_state.context_length() >= max_context_length
@@ -1377,6 +1438,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         // Drop can run this synchronously. Never join another stream here.
         self.submitter.registration.take();
+        let _schedule = mem::replace(&mut self.submitter.schedule, Schedule::Unscheduled);
         if self.closed() {
             return Ok(());
         }

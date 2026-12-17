@@ -30,6 +30,7 @@ pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
     batcher: batch::DecodeBatcher<B>,
+    priority: async_lock::RwLock<()>,
     speculator: Option<DFlashTfmSpeculator<B>>,
     sampling: Sampling<B>,
     context_ring_update: <B::Kernels as Kernels<B>>::ContextRingUpdateKernel,
@@ -144,6 +145,7 @@ impl<B: Backend> Engine<B> {
         Ok(LanguageModel {
             engine: self.clone(),
             batcher: batch::DecodeBatcher::new(),
+            priority: async_lock::RwLock::new(()),
             decoder,
             speculator,
             sampling,

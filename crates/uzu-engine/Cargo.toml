@@ -16,6 +16,7 @@ workspace = true
 default = ["metal", "cpu"]
 
 metal = [
+    "dep:futures-timer",
     "dep:rayon",
     "dep:clang-ast",
     "dep:depfile",
@@ -101,11 +102,13 @@ bytemuck = { workspace = true, features = ["derive"] }
 num-traits.workspace = true
 libm.workspace = true
 futures.workspace = true
+async-lock.workspace = true
 itertools.workspace = true
 parking_lot.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "visionos"))'.dependencies]
+futures-timer = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 obfstr = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, features = ["xxh3"], optional = true }

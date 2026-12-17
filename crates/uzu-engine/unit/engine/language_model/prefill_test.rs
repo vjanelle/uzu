@@ -13,3 +13,28 @@ fn scheduled_prefill_chunks_preserve_order_and_bound() {
         }
     }
 }
+
+#[uzu_test]
+fn priority_streams_share_the_model_and_release_waiting_chats() {
+    use super::Schedule;
+    use futures::{FutureExt, executor::block_on};
+
+    block_on(async {
+        let gate = async_lock::RwLock::new(());
+        let chat = Schedule::enter(&gate, false).await;
+        chat.checkpoint().await;
+        let first = Schedule::enter(&gate, true).await;
+        let second = Schedule::enter(&gate, true).now_or_never().unwrap();
+        first.checkpoint().await;
+        let mut waiting = Box::pin(chat.checkpoint());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(first);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(second);
+        assert!(waiting.now_or_never().is_some());
+        let review = Schedule::enter(&gate, true).await;
+        assert!(chat.checkpoint().now_or_never().is_none());
+        drop(review);
+        assert!(chat.checkpoint().now_or_never().is_some());
+    });
+}

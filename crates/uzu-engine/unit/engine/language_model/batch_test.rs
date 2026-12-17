@@ -79,3 +79,35 @@ fn scheduled_batch_respects_speculative_overlap_and_row_limit() {
     drop(third);
     assert!(!batcher.can_join(8, true));
 }
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn scheduled_prefill_reserves_time_only_for_running_passes() {
+    use std::time::Duration;
+
+    let batcher = super::DecodeBatcher::<Cpu>::new();
+    let _idle = batcher.register();
+    assert!(block_on(batcher.prefill_turn()).is_none());
+
+    let first = batcher.decode_pass();
+    let second = batcher.decode_pass();
+    let turn = block_on(batcher.prefill_turn()).unwrap();
+    drop(first);
+    let mut waiting = Box::pin(batcher.prefill_turn());
+    assert!(waiting.as_mut().now_or_never().is_none());
+    drop(second);
+    // An idle decoder cannot delay the next chunk.
+    assert!(batcher.yield_to_decode(turn, Duration::from_secs(10)).now_or_never().is_some());
+    drop(waiting.now_or_never().unwrap().unwrap());
+
+    let _running = batcher.decode_pass();
+    let turn = block_on(batcher.prefill_turn()).unwrap();
+    let mut yielding = Box::pin(batcher.yield_to_decode(turn, Duration::from_secs(10)));
+    assert!(yielding.as_mut().now_or_never().is_none());
+    assert!(batcher.prefill_turn().now_or_never().is_none());
+    // Cancellation releases the prompt slot, even while a pass is active.
+    drop(yielding);
+    let turn = batcher.prefill_turn().now_or_never().unwrap().unwrap();
+    block_on(batcher.yield_to_decode(turn, Duration::from_secs(10)));
+    assert!(batcher.prefill_turn().now_or_never().unwrap().is_some());
+}

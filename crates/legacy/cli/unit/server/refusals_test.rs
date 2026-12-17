@@ -20,7 +20,7 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         "file_path":"/CANARY_path","content":"CANARY_file","api_key":"CANARY_key"
     }});
     let review = turn.review(
-        "Write",
+        &call,
         "flagged",
         "momonga_flagged",
         Some(0.9047),
@@ -29,8 +29,9 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         None,
         Duration::ZERO,
     );
+    let custom = json!({"name":"CANARY_tool","input":{"command":"CANARY_command"}});
     let skipped = turn.review(
-        "CANARY_tool",
+        &custom,
         "unavailable",
         "d3_busy",
         None,
@@ -39,15 +40,15 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         None,
         Duration::ZERO,
     );
-    let custom = json!({"name":"CANARY_tool","input":{"command":"CANARY_command"}});
     let risk = Scores {
         risky: 0.1,
         needs_review: 0.9,
     };
     let command = "echo CANARY_command";
     let summary = bash::analyze(command).unwrap().summary;
+    let bash_call = json!({"name":"Bash","input":{"command":command}});
     let bash = turn.review(
-        "Bash",
+        &bash_call,
         "flagged",
         "yannelli_needs_review",
         Some(0.999),
@@ -56,7 +57,6 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
         Some(summary),
         Duration::ZERO,
     );
-    let bash_call = json!({"name":"Bash","input":{"command":command}});
     let rows = [(review, &call, None), (skipped, &custom, Some("d3_busy")), (bash, &bash_call, None)]
         .into_iter()
         .map(|(review, call, error)| Refusal {
@@ -78,6 +78,11 @@ async fn summary_mode_keeps_client_text_out_of_sqlite() {
     let bytes = fs::read(&path).unwrap();
     assert!(!bytes.windows(6).any(|s| s == b"CANARY"));
     let reopened = RefusalDb::open(&path).unwrap();
+    let page = reopened.page(None, 50).unwrap();
+    assert_eq!(page["saved"], 3);
+    assert!(page["blocked"][0]["command"].is_null());
+    assert!(page["blocked"][0]["explanation"].is_null());
+    assert!(!page.to_string().contains("CANARY"));
     let conn = reopened.0.lock().unwrap();
     let count = |filter: &str| {
         conn.query_row(&format!("SELECT count(*) FROM refusals WHERE {filter}"), [], |r| r.get::<_, i64>(0)).unwrap()
@@ -133,7 +138,7 @@ async fn migration_preserves_history_and_groups_calls_without_losing_fields() {
         .iter()
         .map(|call| Refusal {
             review: turn.review(
-                "Write",
+                call,
                 "flagged",
                 "d3_uncertain",
                 Some(0.95),
@@ -210,4 +215,110 @@ fn refusal_history_keeps_the_latest_ten_thousand_checks() {
         })
         .unwrap();
     assert_eq!(range, (10000, 2, 10001));
+}
+
+#[rocket::async_test]
+async fn authenticated_history_returns_the_same_details_locally_and_remotely() {
+    use crate::server::{
+        dashboard::{approvals, blocked},
+        request_info::ServerKey,
+    };
+    use rocket::{
+        http::{Header, Status},
+        local::asynchronous::Client,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("refusals.sqlite3");
+    let db = RefusalDb::open(&path).unwrap();
+    let dashboard =
+        Dashboard::new("test".into(), Some("judge".into()), false, false).with_history(true, Some(db.clone()));
+    let turn = dashboard.queue(Api::Anthropic);
+    let bash = |command: &str| json!({"name":"Bash","input":{"command":command,"description":"CANARY_description"}});
+    let proposal = bash("grep kernel main.cc");
+    let review = |call: &Value, outcome, reason| {
+        turn.review(call, outcome, reason, None, GuardCheck::Disabled, Ok(None), None, Duration::ZERO)
+    };
+    review(&bash("ls -a"), "not_flagged", "approved");
+    let write = json!({"name":"Write","input":{"command":"CANARY_command","content":"CANARY_body"}});
+    let rows = [(&write, "unavailable", "chat_timeout"), (&proposal, "flagged", "chat_flagged")]
+        .into_iter()
+        .map(|(call, outcome, reason)| Refusal {
+            review: review(call, outcome, reason),
+            error: None,
+            call,
+            d3_state: Some("CANARY_state".into()),
+            verdict: json!({"explanation":"Outside the project","other":"CANARY_verdict"}),
+        })
+        .collect();
+    db.record(Some("CANARY_request".into()), None, &Value::Null, rows).await;
+
+    let reopened = RefusalDb::open(&path).unwrap();
+    let first = reopened.page(None, 1).unwrap();
+    assert_eq!(first["older"], 1);
+    assert_eq!(first["saved"], 2);
+    let second = reopened.page(Some(1), 1).unwrap();
+    assert_eq!(second["newer"], 2);
+    assert!(second["older"].is_null());
+    assert_eq!(second["blocked"][0]["reason"], "chat_timeout");
+
+    let client = Client::tracked(
+        rocket::build()
+            .manage(ServerKey::new(Some("secret".into())).unwrap())
+            .manage(dashboard.clone())
+            .mount("/", rocket::routes![blocked, approvals]),
+    )
+    .await
+    .unwrap();
+    for path in ["/dashboard/blocked", "/dashboard/approvals"] {
+        assert_eq!(client.get(path).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(
+            client.get(path).header(Header::new("x-api-key", "wrong")).dispatch().await.status(),
+            Status::Unauthorized
+        );
+        let get = |addr: &str| {
+            client.get(path).remote(addr.parse().unwrap()).header(Header::new("x-api-key", "secret")).dispatch()
+        };
+        let response = get("127.0.0.1:4567").await;
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(response.headers().get_one("Cache-Control"), Some("no-store"));
+        let local = response.into_json::<Value>().await.unwrap();
+        assert!(!local.to_string().contains("CANARY"));
+        assert_eq!(local["details"], true);
+        let remote = get("192.0.2.1:4567").await.into_json::<Value>().await.unwrap();
+        assert_eq!(remote, local);
+        if path.ends_with("blocked") {
+            assert_eq!(local["saved"], 2);
+            assert_eq!(local["blocked"][0]["command"], "grep kernel main.cc");
+            assert_eq!(local["blocked"][0]["explanation"], "Outside the project");
+            assert_eq!(local["blocked"][1]["outcome"], "unavailable");
+        } else {
+            assert_eq!(local["saved"], 1);
+            assert_eq!(local["approvals"][0]["command"], "ls -a");
+        }
+    }
+
+    // No key means summaries only, even if the server has access to captured commands.
+    let public = Client::tracked(
+        rocket::build()
+            .manage(ServerKey::new(None).unwrap())
+            .manage(dashboard)
+            .mount("/", rocket::routes![blocked, approvals]),
+    )
+    .await
+    .unwrap();
+    for path in ["/dashboard/blocked", "/dashboard/approvals"] {
+        let page = public
+            .get(path)
+            .header(Header::new("x-api-key", "anything"))
+            .dispatch()
+            .await
+            .into_json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(page["details"], false);
+        assert!(!page.to_string().contains("main.cc"));
+        assert!(!page.to_string().contains("ls -a"));
+        assert!(!page.to_string().contains("Outside the project"));
+    }
 }

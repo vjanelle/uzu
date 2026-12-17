@@ -26,6 +26,7 @@ pub struct TokenStreamMetrics {
 }
 
 pub struct StreamConfig {
+    pub priority: bool,
     pub reply: ChatReplyConfig,
     /// Generated marker after which grammar constraints apply; absent means immediate enforcement.
     pub grammar_trigger: Option<String>,

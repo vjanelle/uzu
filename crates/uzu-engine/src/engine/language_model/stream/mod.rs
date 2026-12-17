@@ -29,6 +29,8 @@ pub enum LanguageModelInput<'a> {
 }
 
 pub struct LanguageModelStreamOptions {
+    /// Only scheduled streams participate in priority scheduling.
+    pub priority: bool,
     pub sampling_method: SamplingMethod,
     pub timestamps: Option<TimestampSender>,
     pub grammar: Option<Grammar>,
@@ -65,6 +67,7 @@ impl<B: Backend> LanguageModel<B> {
             sampling_method: self.default_sampling_method(),
             timestamps: trace::sender_from_env(),
             grammar: None,
+            priority: false,
         }
     }
 

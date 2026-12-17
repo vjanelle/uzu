@@ -130,6 +130,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>().unwrap();
 
         let ChatTokenStreamConfig {
+            priority,
             reply: config,
             grammar_trigger,
         } = config;
@@ -173,6 +174,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         let mut options = self.model.default_stream_options();
         options.sampling_method = sampling_method;
         options.grammar = grammar;
+        options.priority = priority;
 
         let images = match scale_images(&self.model, &input.images) {
             Ok(images) => images,

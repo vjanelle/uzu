@@ -324,3 +324,74 @@ fn scheduled_streams_share_passes_and_stop_prefill() {
     println!("{shared} multi-session GPU passes");
     assert!(shared > 0);
 }
+
+/// Compare one decoder with and without priority. Keep the competing
+/// prefill scheduled in both cases so its chunk size stays the same.
+#[cfg(backend = "metal")]
+#[uzu_test]
+#[ignore]
+fn scheduled_decode_during_prefill() {
+    use crate::{
+        backends::metal::Metal,
+        engine::language_model::stream::{LanguageModelInput, LanguageModelStream, SamplingMethod},
+    };
+    use std::time::Instant;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let prompt: Vec<u64> = (0..8192).map(|i| 100 + i % 3000).collect();
+
+    // Alternate the order to reduce the effect of changes in GPU load.
+    for scheduled in [false, true, true, false, false, true] {
+        let mut state = model.create_empty_state(Some(16384), 42).unwrap();
+        let input = [LanguageModelInput::Tokens(&prompt[..128])];
+        let mut options = model.default_stream_options();
+        options.sampling_method = SamplingMethod::Greedy;
+        let mut stream = if scheduled {
+            runtime
+                .block_on(LanguageModelStream::new_scheduled(&model, &input, &mut state, options, || false))
+                .unwrap()
+                .unwrap()
+        } else {
+            model.stream(&input, &mut state, options).unwrap()
+        };
+        for _ in 0..64 {
+            assert!(runtime.block_on(stream.generate()).unwrap().is_some());
+        }
+        let mut other = model.create_empty_state(Some(16384), 43).unwrap();
+        let before = stream.metrics().num_decode_forward_passes;
+        let start = Instant::now();
+        let (tokens, elapsed) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut prefill = runtime
+                    .block_on(LanguageModelStream::new_scheduled(
+                        &model,
+                        &[LanguageModelInput::Tokens(&prompt)],
+                        &mut other,
+                        model.default_stream_options(),
+                        || false,
+                    ))
+                    .unwrap()
+                    .unwrap();
+                runtime.block_on(prefill.close()).unwrap();
+                start.elapsed().as_secs_f64()
+            });
+            let mut tokens = 0;
+            while !worker.is_finished() {
+                assert!(runtime.block_on(stream.generate()).unwrap().is_some());
+                tokens += 1;
+            }
+            (tokens, worker.join().unwrap())
+        });
+        let passes = stream.metrics().num_decode_forward_passes - before;
+        runtime.block_on(stream.close()).unwrap();
+        assert_eq!(other.tokens(), prompt);
+        assert!(passes > 0);
+        println!(
+            "Scheduled {scheduled}, decode {:.1} tok/s, {:.1} passes/s, prefill {elapsed:.3} s",
+            tokens as f64 / elapsed,
+            passes as f64 / elapsed
+        );
+    }
+}

@@ -70,7 +70,7 @@ pub struct Reviewer {
     authorizer: Arc<Authorizer>,
     pub(super) slot: Option<ReviewSlot>,
     risk: Option<Arc<CommandRisk>>,
-    refusals: Option<RefusalDb>,
+    pub(in crate::server) refusals: Option<RefusalDb>,
 }
 
 impl Reviewer {
@@ -547,16 +547,7 @@ impl Review {
                 Some("not_flagged") => "not_flagged",
                 _ => "unavailable",
             };
-            let review = turn.review(
-                call["name"].as_str().unwrap_or_default(),
-                outcome,
-                reason,
-                score,
-                guard,
-                risk,
-                bash,
-                started.elapsed(),
-            );
+            let review = turn.review(call, outcome, reason, score, guard, risk, bash, started.elapsed());
             if reviewer.refusals.is_some() && outcome != "not_flagged" {
                 refusals.push(Refusal {
                     review,
@@ -611,7 +602,11 @@ impl Reviewer {
                 let task = tokio::spawn(async move {
                     let _slot = slot;
                     let session = cell
-                        .get_or_try_init(|| ChatSession::with_instance_and_energy(&instance, measure_energy))
+                        .get_or_try_init(|| async {
+                            let session = ChatSession::with_instance_and_energy(&instance, measure_energy).await?;
+                            session.prioritize().await;
+                            Ok::<_, uzu::session::chat::ChatSessionError>(session)
+                        })
                         .await
                         .map_err(|_| "chat_error")?;
                     chat::review(session, &system, state).await

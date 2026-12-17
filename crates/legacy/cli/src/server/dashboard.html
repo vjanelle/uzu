@@ -119,18 +119,22 @@ nav a[aria-current]{border-color:currentColor}
 #approvals :is(th,td):last-child{text-align:right;white-space:nowrap}
 #approvals td{padding-block:15px}
 #approvals td:first-child{color:var(--ink);font-size:13px;font-weight:600}
-#approvals td:nth-child(4){width:38%;line-height:1.6;white-space:pre-line}
+#approvals td:nth-child(4){width:49%;line-height:1.6;white-space:pre-line;overflow-wrap:anywhere}
 #approvals td .muted{display:block;font-weight:400;margin-top:3px}
 #approvals .badge{font-size:12px}
+#approvals pre{font:12px/1.55 ui-monospace,monospace;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);border:1px solid var(--line);padding:9px 11px;margin:0 0 6px;border-radius:6px;max-height:12em;overflow:auto}
+#approvals td:nth-child(4) p{margin-bottom:5px;color:var(--ink)}
+#approvals td:nth-child(4) .muted{white-space:pre-line}
+@media(max-width:860px){nav{gap:13px;margin-left:12px;font-size:13px}}
 @media(max-width:700px){
   .counter .throughput{flex-basis:100%;display:flex;align-items:baseline;gap:8px}
   header .wrap{height:auto;flex-wrap:wrap;padding-top:12px}
-  nav{order:1;width:100%;margin:6px 0 0;gap:20px;font-size:13px}
+  nav{order:1;width:100%;margin:6px 0 0;gap:12px;font-size:12px;justify-content:space-between}
   nav a{padding:10px 0}
   #approvals table,#approvals tbody{display:block}
   #approvals thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
-  #approvals tr{display:grid;grid-template-columns:1fr auto;gap:8px;padding:15px;border-top:1px solid var(--line)}
-  #approvals td{border:0;padding:0}
+  #approvals tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:15px;border-top:1px solid var(--line)}
+  #approvals td{border:0;padding:0;min-width:0}
   #approvals td:nth-child(2){text-align:right}
   #approvals td:nth-child(4){grid-column:1/-1;width:auto;grid-row:3;color:var(--muted);font-size:12px}
   #approvals td:last-child{align-self:center}
@@ -141,7 +145,7 @@ nav a[aria-current]{border-color:currentColor}
 <body>
 <header><div class="wrap">
   <div class="brand"><svg aria-hidden="true" width="31" height="31" viewBox="0 0 32 32" fill="none" stroke="#694bde" stroke-width="3.5" stroke-linecap="round"><path d="M4 8v7a12 12 0 0 0 24 0V5"/><path d="M10 5v10a6 6 0 0 0 12 0V8M16 5v10"/></svg><span class="logo">uzu</span></div>
-  <nav aria-label="Dashboard"><a id="metricsLink" href="#metrics">Server metrics</a><a id="approvalsLink" href="#auto-approvals">Auto-approvals</a></nav>
+  <nav aria-label="Dashboard"><a id="metricsLink" href="#metrics">Server metrics</a><a id="blockedLink" href="#blocked">Blocked</a><a id="approvalsLink" href="#auto-approvals">Auto-approvals</a></nav>
   <div class="controls"><span class="muted" id="uptime"></span><span id="state" class="state wait" role="status">Connecting</span>
     <button class="control" id="pause" aria-label="Pause updates"><svg width="13" height="14" viewBox="0 0 14 14" aria-hidden="true"><path id="icon" fill="currentColor" d="M2 1h3v12H2zM9 1h3v12H9z"/></svg><span>Pause</span></button>
   </div>
@@ -186,7 +190,7 @@ nav a[aria-current]{border-color:currentColor}
   </div>
   <div id="approvals" hidden>
     <div class="row title">
-      <div><h1>Auto-approvals <span id="approvalTotal"></span></h1>
+      <div><h1><span id="historyTitle"></span> <span id="approvalTotal"></span></h1>
         <p class="labels" id="approvalReviewer">Waiting for permission data</p></div>
     </div>
     <p id="missed" role="alert" hidden></p>
@@ -200,8 +204,8 @@ nav a[aria-current]{border-color:currentColor}
         </div>
       </div>
       <div class="table-wrap" id="approvalScroll">
-        <table aria-label="Approved tool calls">
-          <thead><tr><th>Tool</th><th>Approved at</th><th>Decision</th><th>Additional checks</th><th>Review time</th></tr></thead>
+        <table aria-labelledby="approvalHeading">
+          <thead><tr><th>Tool</th><th>Checked at</th><th>Decision</th><th>Command and review details</th><th>Review time</th></tr></thead>
           <tbody id="approvalRows"></tbody>
         </table>
         <p class="empty" id="noApprovals">Waiting for auto-approvals</p>
@@ -461,8 +465,13 @@ function reviewNotes(check) {
   const notes = [];
   if (check.reason === "project_removal_approved") notes.push("Single project file · Bash risk advisory");
   if (check.reason === "gh_status_approved") notes.push("Masked GitHub status · Bash risk advisory");
-  if (check.reason === "chat_flagged") notes.push("Permission model declined");
-  if (check.outcome === "unavailable" && check.reason) notes.push(check.reason.replaceAll("_"," "));
+  if (check.outcome === "flagged" && !check.explanation && check.reason !== "d3_uncertain") {
+    notes.push(check.reason === "chat_flagged" ? "Permission model declined" : check.reason.replaceAll("_"," "));
+  }
+  if (check.outcome === "unavailable" && check.reason) {
+    const reasons = {review_queue_timeout:"The review timed out in the queue.",chat_timeout:"The permission model timed out."};
+    notes.push(reasons[check.reason] ?? check.reason.replaceAll("_"," "));
+  }
   if (check.reason === "d3_uncertain") notes.push("Manual review required · Approval threshold 99%");
   if (guard?.status === "scored") notes.push("Momonga · P(safe) "+number(guard.value*100,2,"%"));
   if (guard?.status === "failed") notes.push("Momonga unavailable · "+guard.value);
@@ -477,7 +486,7 @@ function reviewNotes(check) {
       error: "Check skipped · Invalid Bash input or parser error",
       invalid_request: "Check skipped · Missing or unsupported context"
     };
-    notes.push(reason[guard.value] ?? "Momonga skipped · "+guard.value.replaceAll("_"," "));
+    notes.push(reason[guard.value] ?? "Momonga skipped · "+String(guard.value ?? "unknown").replaceAll("_"," "));
   }
   if (check.bash) {
     const count = check.bash.commands;
@@ -488,42 +497,74 @@ function reviewNotes(check) {
   return notes;
 }
 
-let approvalPage, through, showApprovals;
+let approvalPage, through, showApprovals, showBlocked;
 function renderApprovals(d) {
+  const checks = showBlocked ? d.blocked : d.approvals;
   if (approvalPage?.started === d.started && approvalPage.through === d.through &&
-      approvalPage.saved === d.saved && approvalPage.missed === d.missed) return;
+      approvalPage.saved === d.saved && approvalPage.missed === d.missed &&
+      approvalPage.newest === d.newest && approvalPage.details === d.details &&
+      (!showBlocked || (d.details && approvalPage.older === d.older && approvalPage.newer === d.newer))) return;
   if (approvalPage && approvalPage.started !== d.started) through = undefined;
   approvalPage = d;
-  $("approvalTotal").textContent = number(d.saved + d.missed);
-  $("approvalReviewer").textContent = d.reviewer ? "Permission model · "+d.reviewer : "No permission model";
+  $("approvalTotal").textContent = number(d.saved + (d.missed ?? 0));
+  $("approvalReviewer").textContent = showBlocked ? "The reviewer refused the call or could not complete the check." :
+    d.reviewer ? "Permission model · "+d.reviewer : "No permission model";
   $("missed").hidden = !d.missed;
   $("missed").textContent = "The server could not save details for "+number(d.missed)+(d.missed === 1 ? " approval." : " approvals.");
-  $("pager").hidden = d.saved <= d.page_size;
-  const range = $("pager").hidden ? "" : number(d.through - d.approvals.length + 1)+"–"+number(d.through)+" of "+number(d.saved)+" · ";
-  $("approvalRange").textContent = range+"Since "+new Date(d.started).toLocaleString();
-  $("latest").disabled = $("newer").disabled = d.through === d.saved;
-  $("older").disabled = d.through <= d.page_size;
-  $("noApprovals").hidden = d.saved > 0;
-  $("noApprovals").textContent = !d.reviewer ? "Start the server with --permission-model to see auto-approvals." :
-    d.missed ? "No approval details available." : "The server has not approved any tool calls yet.";
+  $("pager").hidden = d.saved <= d.page_size && through == null;
+  if (showBlocked) {
+    $("approvalRange").textContent = !d.details ? "Recent checks only" : checks.length ?
+      "Log entries #"+checks[checks.length-1].id+"–#"+checks[0].id+" · Newest first" : "Server refusal log";
+    $("latest").disabled = $("newer").disabled = !d.newer;
+    $("older").disabled = !d.older;
+    $("noApprovals").textContent = d.saved ? "These entries expired. Select Latest." : "No blocked calls in this history.";
+  } else {
+    const range = $("pager").hidden ? "" : number(d.through - checks.length + 1)+"–"+number(d.through)+" of "+number(d.saved)+" · ";
+    $("approvalRange").textContent = range+"Since "+new Date(d.started).toLocaleString();
+    $("latest").disabled = $("newer").disabled = d.through === d.saved;
+    $("older").disabled = d.through <= d.page_size;
+    $("noApprovals").textContent = !d.reviewer ? "Start the server with --permission-model to see auto-approvals." :
+      d.missed ? "No approval details available." : "The server has not approved any tool calls yet.";
+  }
+  $("retention").textContent = d.details ? (showBlocked ? "Server refusal log · Up to 10,000 checks" : "History resets on restart")+
+    " · Commands can contain secrets. A decision does not confirm execution." :
+    d.log_unavailable ? "The refusal log is unavailable. This page shows only recent checks." :
+    "Set MIRAI_SERVER_API_KEY and restart the server to see command details.";
+  $("noApprovals").hidden = checks.length > 0;
   const rows = $("approvalRows");
   rows.replaceChildren();
-  for (const check of d.approvals) {
-    const notes = reviewNotes(check);
-    const tr = row(rows,check.request,[check.tool === "other" ? "Other" : check.tool,time(check.at),"",
-      notes.join("\n") || "—",number(check.ms,1," ms")]);
-    const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.textContent = check.score == null ? "Chat approval" : "P(safe) "+number(check.score*100,2,"%");
-    tr.cells[2].append(badge);
-    const date = new Date(check.at).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"});
-    for (const [cell,label] of [[0,"Request #"+check.request],[1,date]]) {
-      const detail = document.createElement("span");
-      detail.className = "muted";
-      detail.textContent = label;
-      tr.cells[cell].append(detail);
+  for (const check of checks) {
+    const tr = row(rows,check.request,[check.tool === "other" ? "Other" : check.tool,time(check.at),"","",number(check.ms,1," ms")]);
+    function add(cell,tag,style,text) {
+      const element = document.createElement(tag);
+      element.className = style;
+      element.textContent = text;
+      tr.cells[cell].append(element);
     }
+    const approved = check.outcome === "not_flagged", refused = check.outcome === "flagged";
+    add(2,"span",approved ? "badge" : refused ? "badge error" : "badge wait",
+      approved ? "Approved" : refused ? "Refused" : "Unavailable");
+    if (check.score != null) add(2,"span","muted","P(safe) "+number(check.score*100,2,"%"));
+    if (check.command) add(3,"pre","",check.command);
+    else if (check.tool === "Bash") add(3,"span","muted",d.details ? "No saved command text" :
+      d.log_unavailable ? "Refusal log unavailable" : "No server API key configured");
+    if (check.explanation) add(3,"p","",check.explanation);
+    const notes = reviewNotes(check);
+    if (notes.length) add(3,"span","muted",notes.join("\n"));
+    if (!tr.cells[3].hasChildNodes()) tr.cells[3].textContent = "—";
+    add(0,"span","muted","Request #"+check.request);
+    if (check.id != null) add(0,"span","muted","Log #"+check.id);
+    add(1,"span","muted",new Date(check.at).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"}));
   }
+}
+
+function clearHistory() {
+  approvalPage = undefined;
+  $("approvalRows").replaceChildren();
+  $("noApprovals").hidden = false;
+  $("noApprovals").textContent = "Waiting for permission data";
+  $("approvalTotal").textContent = $("approvalRange").textContent = $("approvalReviewer").textContent = "";
+  $("pager").hidden = $("missed").hidden = true;
 }
 
 let key = "", paused = false, timer, pending;
@@ -537,13 +578,14 @@ async function poll(once = false) {
   const request = new AbortController();
   pending = request;
   const timeout = setTimeout(() => request.abort(),5000);
-  const url = showApprovals ? "/dashboard/approvals"+(through ? "?through="+through : "") : "/dashboard/metrics";
+  const url = showApprovals ? (showBlocked ? "/dashboard/blocked" : "/dashboard/approvals")+(through ? "?through="+through : "") : "/dashboard/metrics";
   try {
     const response = await fetch(url, {
       headers:key ? {"x-api-key":key} : {}, cache:"no-store", redirect:"error", signal:request.signal
     });
     if (pending !== request) return;
     if (response.status === 401) {
+      clearHistory();
       $("failure").textContent = key ? "The server rejected the key. Try again." : "";
       key = "";
       statusLabel("Locked","wait");
@@ -600,20 +642,25 @@ function navigate(end) {
   poll(true);
 }
 $("latest").onclick = () => navigate();
-$("older").onclick = () => navigate(approvalPage.through - approvalPage.page_size);
+$("older").onclick = () => navigate(showBlocked ? approvalPage.older : approvalPage.through - approvalPage.page_size);
 $("newer").onclick = () => {
+  if (showBlocked) return navigate(approvalPage.newer === approvalPage.newest ? undefined : approvalPage.newer);
   const end = approvalPage.through + approvalPage.page_size;
   navigate(end < approvalPage.saved ? end : undefined);
 };
 function route() {
-  showApprovals = location.hash === "#auto-approvals";
+  clearHistory();
+  showBlocked = location.hash === "#blocked";
+  showApprovals = showBlocked || location.hash === "#auto-approvals";
+  $("historyTitle").textContent = showBlocked ? "Blocked calls" : "Auto-approvals";
+  $("approvalHeading").textContent = showBlocked ? "Refused and unavailable tool calls" : "Approved tool calls";
   $("overview").hidden = showApprovals;
   $("approvals").hidden = !showApprovals;
-  const current = showApprovals ? $("approvalsLink") : $("metricsLink");
+  const current = showBlocked ? $("blockedLink") : showApprovals ? $("approvalsLink") : $("metricsLink");
   for (const link of document.querySelectorAll("nav a")) link.removeAttribute("aria-current");
   current.setAttribute("aria-current","page");
   document.title = "uzu · "+current.textContent;
-  $("retention").textContent = showApprovals ? "History resets on restart · The dashboard excludes tool arguments" :
+  $("retention").textContent = showApprovals ? "" :
     "In-memory history · Up to 120 requests and 120 checks";
   navigate();
 }

@@ -1,4 +1,4 @@
-//! Per-server telemetry. Keep memory and response sizes bounded. Never retain prompts, tool inputs, or error strings.
+//! Keep private command details separate from the bounded metrics snapshot.
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard},
@@ -17,9 +17,9 @@ use uzu::types::session::chat::ChatReplyStats;
 
 use super::{
     ChatState,
-    anthropic::{GuardCheck, Scores, bash},
+    anthropic::{GuardCheck, RefusalDb, Scores, bash},
     pool::CacheStats,
-    request_info::RequestInfo,
+    request_info::{RequestInfo, ServerKey},
 };
 
 const LIMIT: usize = 120;
@@ -240,16 +240,17 @@ impl ApprovalHistory {
     fn append(
         &mut self,
         review: &Review,
+        command: Option<&str>,
     ) -> anyhow::Result<()> {
         let db = if let Some(db) = &self.db {
             db
         } else {
             // An empty filename creates a private database that SQLite deletes on close.
             let db = Connection::open("")?;
-            db.execute("CREATE TABLE approvals (id INTEGER PRIMARY KEY, summary TEXT NOT NULL)", [])?;
+            db.execute("CREATE TABLE approvals (id INTEGER PRIMARY KEY, summary TEXT NOT NULL, command TEXT)", [])?;
             self.db.insert(db)
         };
-        db.execute("INSERT INTO approvals(summary) VALUES (?)", [serde_json::to_string(review)?])?;
+        db.execute("INSERT INTO approvals(summary, command) VALUES (?, ?)", (serde_json::to_string(review)?, command))?;
         self.saved += 1;
         Ok(())
     }
@@ -257,18 +258,28 @@ impl ApprovalHistory {
     fn page(
         &self,
         through: usize,
+        details: bool,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let Some(db) = &self.db else {
             return Ok(Vec::new());
         };
-        let mut query = db.prepare("SELECT summary FROM approvals WHERE id <= ? ORDER BY id DESC LIMIT ?")?;
-        let rows = query.query_map([through as i64, APPROVAL_PAGE_SIZE as i64], |row| row.get::<_, String>(0))?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        let mut query = db.prepare("SELECT summary, command FROM approvals WHERE id <= ? ORDER BY id DESC LIMIT ?")?;
+        let mut rows = query.query([through as i64, APPROVAL_PAGE_SIZE as i64])?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut item: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if details && let Some(command) = row.get::<_, Option<String>>(1)? {
+                item["command"] = command.into();
+            }
+            page.push(item);
+        }
+        Ok(page)
     }
 }
 
 #[derive(Serialize)]
 struct ApprovalPage {
+    details: bool,
     started: u64,
     reviewer: Option<String>,
     saved: usize,
@@ -286,7 +297,9 @@ pub fn approvals(
     dashboard: &State<Dashboard>,
     _info: &RequestInfo,
     through: Option<usize>,
+    key: &State<ServerKey>,
 ) -> Result<Approvals, Status> {
+    let details = key.configured();
     let (started, reviewer) = {
         let metrics = dashboard.lock();
         (metrics.started, metrics.reviewer.clone())
@@ -295,13 +308,14 @@ pub fn approvals(
     // Anchor older pages by approval number so new calls cannot shift their rows.
     let through = through.filter(|n| *n > 0 && *n <= history.saved).unwrap_or(history.saved);
     let page = ApprovalPage {
+        details,
         started,
         reviewer,
         saved: history.saved,
         missed: history.missed,
         through,
         page_size: APPROVAL_PAGE_SIZE,
-        approvals: history.page(through).map_err(|error| {
+        approvals: history.page(through, details).map_err(|error| {
             tracing::warn!("Cannot read auto-approvals. {error}");
             Status::InternalServerError
         })?,
@@ -309,11 +323,54 @@ pub fn approvals(
     Ok(Approvals(Json(page), Header::new("Cache-Control", "no-store")))
 }
 
+pub(super) fn command_preview(text: &str) -> String {
+    const LIMIT: usize = 4096;
+    if text.len() <= LIMIT {
+        text.to_owned()
+    } else {
+        format!("{}… [truncated]", &text[..text.floor_char_boundary(LIMIT)])
+    }
+}
+
+#[derive(Responder)]
+pub struct Blocked(Json<serde_json::Value>, Header<'static>);
+
+#[get("/dashboard/blocked?<through>")]
+pub async fn blocked(
+    dashboard: &State<Dashboard>,
+    _info: &RequestInfo,
+    through: Option<i64>,
+    key: &State<ServerKey>,
+) -> Result<Blocked, Status> {
+    let started = dashboard.lock().started;
+    let mut page = if key.configured()
+        && let Some(db) = dashboard.refusals.clone()
+    {
+        tokio::task::spawn_blocking(move || db.page(through, APPROVAL_PAGE_SIZE))
+            .await
+            .map_err(|_| Status::InternalServerError)?
+            .map_err(|error| {
+                tracing::warn!("Cannot read blocked calls. {error}");
+                Status::InternalServerError
+            })?
+    } else {
+        // Without private history, expose only the summaries already visible in metrics.
+        let data = dashboard.lock();
+        let rows: Vec<_> = data.reviews.iter().rev().filter(|r| r.outcome != "not_flagged").collect();
+        serde_json::json!({"blocked":rows, "saved":rows.len(), "details":false,
+                           "log_unavailable":key.configured(), "page_size":LIMIT})
+    };
+    page["started"] = started.into();
+    Ok(Blocked(Json(page), Header::new("Cache-Control", "no-store")))
+}
+
 #[derive(Clone)]
 pub struct Dashboard {
     metrics: Arc<Mutex<Snapshot>>,
     output: Arc<Mutex<OutputWindow>>,
     approvals: Arc<Mutex<ApprovalHistory>>,
+    capture_commands: bool,
+    refusals: Option<RefusalDb>,
 }
 
 fn display_name(name: String) -> String {
@@ -326,6 +383,16 @@ fn display_name(name: String) -> String {
 }
 
 impl Dashboard {
+    pub(super) fn with_history(
+        mut self,
+        capture_commands: bool,
+        refusals: Option<RefusalDb>,
+    ) -> Self {
+        self.capture_commands = capture_commands;
+        self.refusals = refusals;
+        self
+    }
+
     pub(super) fn with_disk(
         self,
         disk: DiskMetrics,
@@ -356,6 +423,8 @@ impl Dashboard {
             })),
             output: Arc::default(),
             approvals: Arc::default(),
+            capture_commands: false,
+            refusals: None,
         }
     }
 
@@ -551,7 +620,7 @@ impl Turn {
 
     pub(super) fn review(
         &self,
-        tool: &str,
+        call: &serde_json::Value,
         outcome: &'static str,
         reason: &'static str,
         score: Option<f64>,
@@ -561,6 +630,7 @@ impl Turn {
         elapsed: Duration,
     ) -> Review {
         const TOOLS: [&str; 8] = ["Bash", "Write", "Edit", "Read", "Grep", "Glob", "WebFetch", "WebSearch"];
+        let tool = call["name"].as_str().unwrap_or_default();
         let review = Review {
             request: self.id,
             at: now(),
@@ -576,7 +646,12 @@ impl Turn {
         };
         if outcome == "not_flagged" {
             let mut history = self.dashboard.approvals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Err(error) = history.append(&review) {
+            let command = if self.dashboard.capture_commands && review.tool == "Bash" {
+                call["input"]["command"].as_str().map(command_preview)
+            } else {
+                None
+            };
+            if let Err(error) = history.append(&review, command.as_deref()) {
                 history.missed += 1;
                 tracing::warn!("Cannot record an auto-approval. {error}");
             }

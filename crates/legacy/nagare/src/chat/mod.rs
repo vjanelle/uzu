@@ -146,6 +146,13 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    /// Give this dedicated session priority on the shared token model.
+    pub async fn prioritize(&self) {
+        if let Instance::Token(session) = &mut *self.instance.lock().await {
+            session.priority = true;
+        }
+    }
+
     /// Estimate retained inference state without blocking a request that is still winding down.
     pub fn try_cache_bytes(&self) -> Option<usize> {
         match &*self.instance.try_lock().ok()? {

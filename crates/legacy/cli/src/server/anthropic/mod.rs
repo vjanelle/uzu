@@ -32,6 +32,7 @@ use super::{
     web_search::{SearchProvider, SearchRequest},
 };
 use input::Input;
+pub(super) use refusals::RefusalDb;
 use response::Output;
 pub(crate) use review::GuardCheck;
 pub use review::{Authorizer, Reviewer};

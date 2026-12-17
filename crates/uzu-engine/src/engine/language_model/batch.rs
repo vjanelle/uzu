@@ -105,6 +105,10 @@ pub(super) struct DecodeBatcher<B: Backend> {
     #[cfg(test)]
     pub(super) shared_passes: AtomicUsize,
     active: AtomicUsize,
+    #[cfg(backend = "metal")]
+    decoding: AtomicUsize,
+    #[cfg(backend = "metal")]
+    prefill: async_lock::Mutex<()>,
     ready: Mutex<Vec<Lane<B>>>,
     changed: Condvar,
     // A previous batch can still need its scratch pages for acceptance.
@@ -112,6 +116,13 @@ pub(super) struct DecodeBatcher<B: Backend> {
 }
 
 pub(super) struct Registration<'a>(&'a AtomicUsize);
+
+impl<'a> Registration<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
@@ -125,6 +136,10 @@ impl<B: Backend> DecodeBatcher<B> {
             #[cfg(test)]
             shared_passes: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            #[cfg(backend = "metal")]
+            decoding: AtomicUsize::new(0),
+            #[cfg(backend = "metal")]
+            prefill: async_lock::Mutex::new(()),
             ready: Mutex::new(Vec::new()),
             changed: Condvar::new(),
             pools: Mutex::new(Vec::new()),
@@ -132,8 +147,37 @@ impl<B: Backend> DecodeBatcher<B> {
     }
 
     pub fn register(&self) -> Registration<'_> {
-        self.active.fetch_add(1, Ordering::Relaxed);
-        Registration(&self.active)
+        Registration::new(&self.active)
+    }
+
+    // A registered stream may pause between tokens. Reserve GPU time only
+    // while generate() has a pass in progress.
+    #[cfg(backend = "metal")]
+    pub fn decode_pass(&self) -> Registration<'_> {
+        Registration::new(&self.decoding)
+    }
+
+    // When a decoder is active, let only one long prompt submit a chunk.
+    // Decoders never take this lock, including when they form a batch.
+    #[cfg(backend = "metal")]
+    pub async fn prefill_turn(&self) -> Option<async_lock::MutexGuard<'_, ()>> {
+        if self.decoding.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(self.prefill.lock().await)
+    }
+
+    #[cfg(backend = "metal")]
+    pub async fn yield_to_decode(
+        &self,
+        _turn: async_lock::MutexGuard<'_, ()>,
+        elapsed: Duration,
+    ) {
+        // Give decode at most one chunk's worth of time. Bound the delay
+        // even if a decoder stalls or another request slows the GPU.
+        if self.decoding.load(Ordering::Relaxed) > 0 {
+            futures_timer::Delay::new(elapsed.min(Duration::from_millis(64))).await;
+        }
     }
 
     pub fn can_join(

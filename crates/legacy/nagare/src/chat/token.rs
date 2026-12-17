@@ -46,6 +46,7 @@ type PreparePrompt =
     Box<dyn FnOnce(&mut dyn State, &[u64], usize, &CancellationToken) -> std::io::Result<(usize, usize)> + Send + Sync>;
 
 pub struct Session {
+    pub(super) priority: bool,
     prepare_prompt: Option<PreparePrompt>,
     instance: Arc<dyn ChatTokenBackendInstance>,
     state: Box<dyn State>,
@@ -156,6 +157,7 @@ impl Session {
             prefix_valid: true,
             snapshot: snapshot::Turn::default(),
             prepare_prompt: None,
+            priority: false,
             qwen4,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
@@ -247,6 +249,7 @@ impl Session {
         let instance = self.instance.as_ref();
         let cancel_token = cancel_token.child_token();
         let stream_config = StreamConfig {
+            priority: self.priority,
             reply: config.clone(),
             grammar_trigger: self.encoding.grammar_trigger().map(str::to_owned),
         };
