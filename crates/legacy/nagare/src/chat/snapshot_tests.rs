@@ -375,6 +375,9 @@ async fn snapshot_refuses_interrupted_tool_calls_and_late_cancellation() {
         "<tool_call>\n<function=inspect>\n<parameter=key>unfinished<|im_end|>",
         "<tool_call>\n<function=inspect>\n<parameter=key>unfinished</function>\n</tool_call><|im_end|>",
         "<tool_call>\n<function=inspect>\n</tool_call><|im_end|>",
+        // The extractor keeps the first argument and silently drops the second.
+        "<tool_call>\n<function=inspect>\n<parameter=a>1</parameter><parameter=>2</parameter>\n</function>\n</tool_call><|im_end|>",
+        "<tool_call>\n<function=inspect>\n<parameter=a>1</parameter><parameter=b\nc>2</parameter>\n</function>\n</tool_call><|im_end|>",
     ] {
         let (chat, _) = session(unfinished).await;
         chat.reply(request(), ChatReplyConfig::default()).await.unwrap();

@@ -154,6 +154,7 @@ impl HanashiEncodingImpl {
                         .trim_start()
                         .strip_prefix("<parameter=")
                         .and_then(|text| text.split_once('>'))
+                        .filter(|(name, _)| !name.is_empty() && !name.contains('\n'))
                         .and_then(|(_, text)| text.split_once("</parameter>"))
                     else {
                         return false;
