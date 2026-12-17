@@ -203,6 +203,22 @@ impl EncodingTrait for HanashiEncodingImpl {
 }
 
 impl HanashiEncodingImpl {
+    /// Render only the leading instructions, without a user or generation frame.
+    /// The caller must compare these IDs with the full prompt after tokenization.
+    pub fn instruction_tokens(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<Vec<TokenId>, Error> {
+        let end =
+            messages.iter().take_while(|m| matches!(m.role, ChatRole::System {} | ChatRole::Developer {})).count();
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        let instructions = self.fill_default_content(&messages[..end])?;
+        let (text, sentinel) = self.render_messages(&instructions, false, None)?;
+        self.tokenize_rendered(&text, sentinel.as_deref())
+    }
+
     pub(super) fn count_input_tokens(
         &mut self,
         messages: &[ChatMessage],

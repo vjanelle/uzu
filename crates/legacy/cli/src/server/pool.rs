@@ -49,6 +49,19 @@ impl<T> Drop for IdleCharge<T> {
     }
 }
 
+// Shared checkpoints borrow unused space. An empty cache leaves the full
+// budget available to conversation slots. Failed exports return the charge.
+pub(super) struct SharedCharge<T> {
+    slots: Arc<Mutex<Slots<T>>>,
+    bytes: usize,
+}
+
+impl<T> Drop for SharedCharge<T> {
+    fn drop(&mut self) {
+        self.slots.lock().unwrap().budget += self.bytes;
+    }
+}
+
 pub(super) type Reservation<T> = BoxFuture<'static, Admission<T>>;
 
 pub(super) struct Admission<T> {
@@ -136,6 +149,21 @@ impl<T: Send + 'static> Pool<T> {
                 bytes,
             },
         ))
+    }
+
+    pub fn borrow_idle_bytes(
+        &self,
+        bytes: usize,
+    ) -> Option<SharedCharge<T>> {
+        let mut slots = self.slots.lock().unwrap();
+        if bytes > slots.budget - slots.used {
+            return None;
+        }
+        slots.budget -= bytes;
+        Some(SharedCharge {
+            slots: self.slots.clone(),
+            bytes,
+        })
     }
 
     pub fn cache_stats(&self) -> CacheStats {

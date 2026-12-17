@@ -119,6 +119,26 @@ pub trait State: Send + Sync + Any + 'static {
         false
     }
 
+    /// Process prompt tokens without accepting any generated tokens. On success
+    /// the state includes this span, even when the checkpoint exceeds the budget.
+    fn prefill_checkpoint(
+        &mut self,
+        _tokens: &[u64],
+        _reserve: &mut dyn FnMut(usize) -> bool,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<Option<Vec<u8>>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Restore only a prompt that the caller supplied in full.
+    fn restore_checkpoint(
+        &mut self,
+        _tokens: &[u64],
+        _bytes: &[u8],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Only a successfully closed stream can report a snapshot size.
     fn snapshot_len(&self) -> io::Result<u64> {
         Err(io::ErrorKind::Unsupported.into())

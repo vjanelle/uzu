@@ -102,7 +102,7 @@ If the backend fails after HTTP 200, the JSON response contains an `error` field
 Sessions share model weights. Each session has a separate conversation and token cache.
 Permission checks use a separate context. Waiting requests also use memory for their input.
 
-Use `--prefix-cache-mib` to set the memory budget for idle token sessions. The default is 8192 MiB.
+Use `--prefix-cache-mib` to set the memory budget for idle sessions and shared prefixes. The default is 8192 MiB.
 For example, `--max-parallel 5 --prefix-cache-mib 8192` lets five requests run while other conversations stay in memory.
 The server allocates memory as needed. The budget covers persistent model buffers and an estimate of token and image storage.
 It excludes active sessions, model weights, and other process memory. Set the budget to 0 or use `--no-prefix-cache` to disable reuse.
@@ -120,6 +120,25 @@ The engine processes text prompts in chunks of up to 512 tokens. This lets other
 More active chats can increase total throughput and reduce the rate for each chat.
 
 These limits do not apply to dedicated decision servers.
+
+### Shared tool definitions and system instructions
+
+On macOS Metal, the local Qwen4-35B-A3B-M model with DFlash can reuse a prompt prefix across separate chats.
+The server checks for a matching conversation first. A new chat can reuse a checkpoint of at least 512 identical leading tokens.
+The server checks RAM first. It checks encrypted disk storage only if you enable it and no shared prefix matches in RAM.
+
+Qwen4 places tool definitions before system text. Keep the tool order stable and put variable details at the end of the system text.
+A change near the start can prevent reuse of all later tokens. The first request can take longer while the server creates checkpoints.
+
+Each session copies the checkpoint into its own model state and uses its own sampling seed.
+Shared checkpoints exclude user messages, replies, private reasoning and permission reviews.
+Requests must use the same API and server credential. Without authentication, the server permits sharing only on loopback.
+With disk caching enabled, the server can save tool definitions and system instructions after their first reuse.
+
+By default, checkpoints can use one eighth of the RAM budget, up to 1024 MiB.
+They borrow unused space and return it on eviction. Set `--shared-prefix-mib` below `--prefix-cache-mib` to change this limit.
+Use `--shared-prefix-mib 0` to disable only sharing. Use `--no-prefix-cache` to disable all reuse.
+Claude Code needs no configuration change.
 
 ### Encrypted disk cache
 
@@ -163,6 +182,7 @@ The script runs test servers with temporary storage and a test key. It checks wa
 ```bash
 export TEST_MODEL="$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M"
 python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL"
+python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL" --shared-only
 ```
 
 ### Live dashboard
@@ -181,8 +201,12 @@ Use the arrow keys on the chart to inspect a request.
 The cache hit rate is the percentage of input tokens that the server reused for that request.
 **Recent requests** shows the idle session count, estimated memory use, budget, and eviction count.
 The count includes sessions that could not fit or whose size was unknown.
-**Source** shows fresh prefill, RAM reuse, disk reuse or a failed disk restore.
-**Restore** measures the disk attempt. **First token** measures time from request arrival to the first generated output.
+**Shared prefixes** shows memory use, hits, reused tokens, evictions and estimated time saved.
+The estimate uses measured prefill rates and restore times. It excludes the cost of creating checkpoints.
+The `shared_prefix` object in `/dashboard/metrics` contains these values.
+**Source** distinguishes shared RAM and disk hits from conversation reuse, fresh prefill and failed disk restores.
+**Restore** measures the shared checkpoint restore or the attempt to restore a conversation from disk.
+**First token** measures time from request arrival to the first generated output.
 It includes input processing, queue time and any restore. The chart retains the model's separate time to first token.
 The `disk` object in `/dashboard/metrics` reports usage, limits, counts, writer memory and the reason for disabled storage.
 Read and write times accumulate since startup. Write time includes the state digest and the encrypted write.

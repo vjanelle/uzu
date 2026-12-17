@@ -262,6 +262,22 @@ impl ChatSession {
         f(session, &mut history)
     }
 
+    /// Install a one-shot handler on a fresh Qwen4 session. The handler receives
+    /// verified instruction tokens and returns (processed rows, reused rows).
+    pub fn on_fresh_prompt(
+        &self,
+        prepare: impl FnOnce(&mut dyn shoji::traits::State, &[u64], usize, &CancellationToken) -> io::Result<(usize, usize)>
+        + Send
+        + Sync
+        + 'static,
+    ) -> io::Result<()> {
+        self.with_idle(|session, history| {
+            check(session.qwen4 && history.is_empty() && session.encoding.state().tokens.is_empty())?;
+            session.prepare_prompt = Some(Box::new(prepare));
+            Ok(())
+        })
+    }
+
     /// Inspect accepted IDs and both seeds without copying model buffers.
     /// The session can be a completed RAM turn or a private restore.
     pub fn snapshot_identity<R>(

@@ -194,6 +194,7 @@ pub(in crate::server) async fn test_client(
 ) -> Client {
     let server = rocket::build()
         .manage(ChatState {
+            shared: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk: None,
             pool,

@@ -400,3 +400,51 @@ async fn snapshot_refuses_interrupted_tool_calls_and_late_cancellation() {
     stream.cancel_token().cancel();
     assert!(chat.snapshot_len().is_err());
 }
+
+#[tokio::test]
+async fn shared_prompt_stops_before_user_and_preserves_usage() {
+    let mut messages = request();
+    messages[0] = messages[0].clone().with_text("Stable instructions.".into());
+    let (baseline, backend) = session("Done.<|im_end|>").await;
+    baseline.reply(messages.clone(), ChatReplyConfig::default()).await.unwrap();
+    let full = backend.inputs.lock().unwrap()[0].clone();
+    let (chat, backend) = session("Done.<|im_end|>").await;
+    let tokenizer = backend.tokenizer.clone();
+    let prefix = Arc::new(StdMutex::new(Vec::new()));
+    let captured = prefix.clone();
+    chat.on_fresh_prompt(move |state, ids, tools_end, _| {
+        let text = tokenizer.decode(&ids.iter().map(|&id| id as u32).collect::<Vec<_>>(), false).unwrap();
+        assert!(text.contains("inspect") && text.contains("Stable instructions."));
+        assert!(!text.contains("Check.") && !text.contains("<|im_start|>user"));
+        assert!(tools_end > 0 && tools_end < ids.len());
+        *captured.lock().unwrap() = ids.to_vec();
+        (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap().0 = ids.to_vec();
+        Ok((ids.len(), tools_end))
+    })
+    .unwrap();
+    let replies = chat.reply(messages, ChatReplyConfig::default()).await.unwrap();
+    let stats = &replies[0].stats;
+    let cached = stats.tokens_count_input_cached.unwrap();
+    assert!(cached > 0 && (cached as usize) < prefix.lock().unwrap().len());
+    assert_eq!((cached + stats.tokens_count_input.unwrap()) as usize, full.len());
+    let mut all = prefix.lock().unwrap().clone();
+    all.extend(&backend.inputs.lock().unwrap()[0]);
+    assert_eq!(all, full);
+    assert!(chat.on_fresh_prompt(|_, _, _, _| unreachable!()).is_err());
+}
+
+#[tokio::test]
+async fn shared_prompt_discards_partial_restore() {
+    let (chat, backend) = session("Done.<|im_end|>").await;
+    chat.on_fresh_prompt(|state, ids, _, _| {
+        (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap().0 = ids.to_vec();
+        Err(io::ErrorKind::InvalidData.into())
+    })
+    .unwrap();
+    let replies = chat.reply(request(), ChatReplyConfig::default()).await.unwrap();
+    assert_eq!(replies[0].stats.tokens_count_input_cached, Some(0));
+    let (control, expected) = session("Done.<|im_end|>").await;
+    control.reply(request(), ChatReplyConfig::default()).await.unwrap();
+    assert_eq!(*backend.inputs.lock().unwrap(), *expected.inputs.lock().unwrap());
+    assert!(chat.snapshot_len().is_ok());
+}

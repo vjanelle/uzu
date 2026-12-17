@@ -173,7 +173,7 @@ nav a[aria-current]{border-color:currentColor}
   </div>
   <div class="grid tables">
     <section class="panel">
-      <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p><p class="muted" id="diskUsage"></p><p class="muted" id="diskActivity"></p></div><span class="muted" id="requestCount"></span></div>
+      <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p><p class="muted" id="sharedUsage"></p><p class="muted" id="diskUsage"></p><p class="muted" id="diskActivity"></p></div><span class="muted" id="requestCount"></span></div>
       <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Cache status</th><th>Source</th><th>Restore</th><th title="Request arrival to first output, including queue and restore">First token</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
       <p class="empty" id="noRequests">Chat requests will appear here.</p>
     </section>
@@ -212,7 +212,7 @@ nav a[aria-current]{border-color:currentColor}
 </main>
 <dialog id="login" aria-labelledby="loginTitle"><form id="auth"><h2 id="loginTitle">Connect to the server</h2>
   <p>Enter the server API key. This tab keeps it in memory until you reload or close it.</p>
-  <input id="password" type="password" aria-label="Server API key" placeholder="Server API key" autocomplete="off" required>
+  <input id="password" type="password" aria-label="Server API key" placeholder="Server API key" autocomplete="off" data-1p-ignore required>
   <div id="failure" role="alert"></div><button>Connect</button>
 </form></dialog>
 <script>
@@ -361,7 +361,7 @@ function cardReading(metric, active, history) {
   };
 }
 
-const cacheSource = {ram:"RAM", disk:"Disk", fresh:"Fresh", failed_restore:"Failed restore"};
+const cacheSource = {shared_ram:"Shared RAM", shared_disk:"Shared disk", ram:"RAM", disk:"Disk", fresh:"Fresh", failed_restore:"Failed restore"};
 const cacheStatus = {
   disabled:"Off", no_idle_match:"No idle match", history_changed:"History changed",
   matched:"History matched", token_mismatch:"Token mismatch", hit:"Hit"
@@ -404,6 +404,15 @@ function renderMetrics(d) {
   $("cacheUsage").textContent = d.cache
     ? `${number(d.cache.idle)} idle · ${number(d.cache.bytes/2**20,1)} of ${number(d.cache.budget/2**20)} MiB · ${number(d.cache.evictions)} evictions`
     : "";
+  const shared = d.shared_prefix;
+  $("sharedUsage").textContent = shared ? [
+    "Shared prefixes · "+number(shared.entries)+" entries",
+    number(shared.bytes/2**20,1)+" of "+number(shared.budget/2**20,1)+" MiB",
+    number(shared.hits)+" hits ("+number(shared.disk_hits)+" from disk)",
+    number(shared.tokens)+" tokens reused",
+    number(shared.evictions)+" evictions",
+    "est. "+number(shared.estimated_saved_ms/1000,1)+" s saved"
+  ].join(" · ") : "";
   const disk = d.disk;
   $("diskUsage").textContent = disk.disabled_reason
     ? "Disk off · "+disk.disabled_reason.replaceAll("_"," ")

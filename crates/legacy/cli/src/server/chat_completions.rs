@@ -47,6 +47,7 @@ use crate::{
 };
 
 pub struct ChatState {
+    pub(super) shared: Option<Arc<super::shared_prefix::SharedPrefixes>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) disk: Option<super::disk_cache::worker::DiskCache>,
     pub(super) routing: Option<Arc<Routing>>,
@@ -897,6 +898,7 @@ async fn run_blocking(
     // cannot be cancelled: racing each chunk against the channel closing
     // notices a disconnect mid-generation. Cancelling stops the backend at the
     // next token boundary and lets the session run its cancelled-turn cleanup.
+    log.turn.share_prompt(session);
     let stream = session.reply_with_stream(input, config).await;
     let mut final_replies = Vec::new();
     loop {
@@ -1048,6 +1050,7 @@ async fn run_stream(
         return;
     }
 
+    log.turn.share_prompt(session);
     let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
@@ -1405,7 +1408,9 @@ pub async fn handle_chat_completions(
         invalid_echo,
     };
     let log = RequestLog::start(
-        dashboard.queue_at(Api::OpenAI, request_info.arrived),
+        dashboard
+            .queue_at(Api::OpenAI, request_info.arrived)
+            .with_shared(chat.shared.clone().filter(|_| !invalid_echo)),
         is_stream,
         request.messages.len(),
         request.tools.as_ref().map_or(0, Vec::len),

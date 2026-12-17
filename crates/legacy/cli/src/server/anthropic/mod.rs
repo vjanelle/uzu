@@ -149,7 +149,7 @@ pub async fn messages(
     };
     let stream = input.stream;
     let mut reviewer = reviewer.inner().clone();
-    let turn = dashboard.queue_at(Api::Anthropic, info.arrived);
+    let turn = dashboard.queue_at(Api::Anthropic, info.arrived).with_shared(chat.shared.clone());
     let prefix_cache = chat.prefix_cache;
     let routing = chat.routing.clone();
     // Establish the branch before spawning. Task scheduling can reorder turns.
@@ -233,6 +233,7 @@ async fn generate(
         return Ok(());
     }
     out.start(&input.model);
+    turn.share_prompt(session);
     let stream = session.reply_with_stream(messages, input.config.clone()).await;
     let mut last = None;
     loop {

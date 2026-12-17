@@ -81,6 +81,7 @@ pub fn metrics(
     chat: &State<ChatState>,
 ) -> Metrics {
     let mut snapshot = dashboard.snapshot();
+    snapshot.shared_prefix = chat.shared.as_ref().map(|shared| shared.stats());
     if chat.supports_token_count && chat.prefix_cache {
         snapshot.cache = Some(chat.pool.cache_stats());
     }
@@ -194,6 +195,7 @@ pub(super) struct Review {
 
 #[derive(Clone, Serialize, Default)]
 struct Snapshot {
+    shared_prefix: Option<super::shared_prefix::Stats>,
     disk: DiskMetrics,
     cache: Option<CacheStats>,
     model: String,
@@ -388,6 +390,8 @@ impl Dashboard {
         data.queued += 1;
         data.next_id += 1;
         Turn {
+            shared: None,
+            shared_hit: Arc::default(),
             cache: None,
             dashboard: self.clone(),
             id: data.next_id,
@@ -413,6 +417,8 @@ enum Phase {
 
 /// Follows ownership of the generation task, including early returns and disconnected clients.
 pub struct Turn {
+    shared: Option<Arc<super::shared_prefix::SharedPrefixes>>,
+    shared_hit: Arc<std::sync::OnceLock<super::shared_prefix::Hit>>,
     pub(super) cache: Option<CacheStatus>,
     dashboard: Dashboard,
     id: usize,
@@ -429,6 +435,23 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub(super) fn with_shared(
+        mut self,
+        cache: Option<Arc<super::shared_prefix::SharedPrefixes>>,
+    ) -> Self {
+        self.shared = cache;
+        self
+    }
+
+    pub(super) fn share_prompt(
+        &self,
+        session: &uzu::session::chat::ChatSession,
+    ) {
+        if let Some(cache) = &self.shared {
+            cache.attach(session, self.api, self.shared_hit.clone());
+        }
+    }
+
     pub fn seconds(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -451,15 +474,16 @@ impl Turn {
         stats: &ChatReplyStats,
     ) -> Sample {
         Sample {
-            cache_source: match (self.restored, stats.tokens_count_input_cached) {
-                (Some(false), _) | (Some(true), Some(0)) => Some("failed_restore"),
-                (_, Some(0)) => Some("fresh"),
-                (Some(true), Some(_)) => Some("disk"),
-                (_, Some(_)) => Some("ram"),
-                (_, None) => None,
+            cache_source: match (self.shared_hit.get(), self.restored, stats.tokens_count_input_cached) {
+                (Some(hit), _, Some(n)) if n > 0 => Some(hit.source),
+                (_, Some(false), _) | (_, Some(true), Some(0)) => Some("failed_restore"),
+                (_, _, Some(0)) => Some("fresh"),
+                (_, Some(true), Some(_)) => Some("disk"),
+                (_, _, Some(_)) => Some("ram"),
+                (_, _, None) => None,
             },
             queue_ms: self.queue_ms,
-            restore_ms: self.restore_ms,
+            restore_ms: self.shared_hit.get().map(|hit| hit.ms).or(self.restore_ms),
             arrival_to_first_token_ms: self.arrival_to_first_token_ms,
             // A matching transcript can still fail token or image validation.
             cache: match (self.cache, stats.tokens_count_input_cached) {

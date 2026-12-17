@@ -42,7 +42,11 @@ use crate::{
     util::helpers::error_stream,
 };
 
+type PreparePrompt =
+    Box<dyn FnOnce(&mut dyn State, &[u64], usize, &CancellationToken) -> std::io::Result<(usize, usize)> + Send + Sync>;
+
 pub struct Session {
+    prepare_prompt: Option<PreparePrompt>,
     instance: Arc<dyn ChatTokenBackendInstance>,
     state: Box<dyn State>,
     encoding: Encoding,
@@ -151,6 +155,7 @@ impl Session {
             energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
             snapshot: snapshot::Turn::default(),
+            prepare_prompt: None,
             qwen4,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
@@ -166,6 +171,7 @@ impl Session {
     }
 
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
+        self.prepare_prompt = None;
         self.snapshot = snapshot::Turn::default();
         self.prefix_valid = false;
         self.encoding.reset().map_err(ChatSessionError::backend)?;
@@ -190,18 +196,55 @@ impl Session {
         }
 
         self.prefix_valid = false;
-        let cached_tokens_input = match self.prepare_input(input).await {
+        let mut cached_tokens_input = match self.prepare_input(input).await {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
         };
 
-        let instance = self.instance.as_ref();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let energy_measurement = match self.energy_recorder.begin() {
             Ok(measurement) => measurement,
             Err(error) => return error_stream(error.into()),
         };
-        let time_prefill_start = Instant::now();
+        let mut time_prefill_start = Instant::now();
+        // The parser always sees the complete request. Only the model skips the
+        // shared rows. Keep newly computed checkpoint rows in the prefill count.
+        let mut total_tokens_input = self.input.tokens.len();
+        if let Some(prepare) = self.prepare_prompt.take()
+            && cached_tokens_input == 0
+            && self.input.images.is_empty()
+            && self.instance.max_context_length().is_some_and(|max| total_tokens_input < max)
+            && let Encoding::Hanashi(encoding) = &mut self.encoding
+            && let Ok(instructions) = encoding.instruction_tokens(input)
+            && !instructions.is_empty()
+            && instructions.len() < total_tokens_input
+            && self.input.tokens.iter().copied().zip(&instructions).all(|(a, b)| a == u64::from(*b))
+        {
+            let tools_end = encoding.state().tokens[..instructions.len()]
+                .iter()
+                .position(|t| t.is_special && t.value == "<|im_end|>")
+                .map_or(0, |i| i + 1);
+            let prefix = &self.input.tokens[..instructions.len()];
+            match prepare(self.state.as_mut(), prefix, tools_end, &cancel_token) {
+                Ok((processed, cached)) if processed <= prefix.len() && cached <= processed => {
+                    self.input.tokens.drain(..processed);
+                    cached_tokens_input = cached;
+                    total_tokens_input -= cached;
+                    if processed == cached {
+                        // As for a session restore, report only actual inference time.
+                        time_prefill_start = Instant::now();
+                    }
+                },
+                _ => {
+                    // Never continue from a partially imported or cancelled backend.
+                    self.state = match self.instance.state().await {
+                        Ok(state) => state,
+                        Err(error) => return error_stream(error.into()),
+                    };
+                },
+            }
+        }
+        let instance = self.instance.as_ref();
         let cancel_token = cancel_token.child_token();
         let stream_config = StreamConfig {
             reply: config.clone(),
@@ -224,7 +267,7 @@ impl Session {
             time_prefill_start,
             time_first_token: None,
             input_energy: None,
-            total_tokens_input: self.input.tokens.len(),
+            total_tokens_input,
             cached_tokens_input,
             cached_image_extra_tokens: self.image_extra_tokens,
             image_extra_tokens: &mut self.image_extra_tokens,

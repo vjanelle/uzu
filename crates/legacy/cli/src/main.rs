@@ -60,6 +60,9 @@ enum Commands {
         /// Memory budget in MiB for idle prefix caches. Set 0 to retain no idle sessions.
         #[arg(long, default_value_t = 8192)]
         prefix_cache_mib: usize,
+        /// RAM for shared tools and system prefixes, within --prefix-cache-mib. Set 0 to disable sharing.
+        #[arg(long)]
+        shared_prefix_mib: Option<usize>,
         /// Maximum encrypted disk cache size in GiB. Set 0 to disable persistence.
         #[arg(long, default_value_t = 0)]
         prefix_cache_disk_gib: u64,
@@ -107,6 +110,7 @@ async fn run(cli: Cli) -> Result<()> {
             max_parallel,
             queue_depth,
             prefix_cache_mib,
+            shared_prefix_mib,
             prefix_cache_disk_gib,
             prefix_cache,
             no_prefix_cache,
@@ -123,6 +127,7 @@ async fn run(cli: Cli) -> Result<()> {
                 max_parallel.get(),
                 queue_depth,
                 prefix_cache_mib,
+                shared_prefix_mib,
                 prefix_cache_disk_gib,
                 (prefix_cache || !no_prefix_cache) && prefix_cache_mib > 0,
                 verbose_file_log,

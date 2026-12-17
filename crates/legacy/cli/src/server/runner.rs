@@ -53,6 +53,7 @@ pub async fn run_server(
     max_parallel: usize,
     queue_depth: usize,
     prefix_cache_mib: usize,
+    shared_prefix_mib: Option<usize>,
     prefix_cache_disk_gib: u64,
     prefix_cache: bool,
     verbose_file_logs: bool,
@@ -282,6 +283,10 @@ pub async fn run_server(
         let disk = routing.as_ref().map(|r| DiskCache::new(r.store.clone(), budget));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let worker = disk.clone();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let shareable = shared_prefix_mib != Some(0)
+            && budget > 0
+            && identity::eligible(&instance, rocket.state::<ServerKey>().unwrap(), address);
         let create = move || {
             let slot = ChatSlot::new(instance.clone(), measure_energy);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -299,7 +304,27 @@ pub async fn run_server(
         if let Some(disk) = &disk {
             disk.attach(&mut pool);
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let shared = if shareable {
+            let shared_budget = shared_prefix_mib
+                .map_or(Some((budget / 8).min(1 << 30)), |mib| mib.checked_mul(1 << 20))
+                .context("--shared-prefix-mib is too large")?;
+            anyhow::ensure!(shared_budget < budget, "--shared-prefix-mib must be smaller than --prefix-cache-mib");
+            (shared_budget > 0).then(|| {
+                Arc::new(super::shared_prefix::SharedPrefixes::new(
+                    &pool,
+                    shared_budget,
+                    routing.as_deref(),
+                    disk.clone(),
+                ))
+            })
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let shared = None;
         let state = ChatState {
+            shared,
             routing,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk,
@@ -414,6 +439,7 @@ async fn disk_cache_test_server() -> Result<()> {
         value("UZU_TEST_PARALLEL", "2").parse()?,
         value("UZU_TEST_QUEUE_DEPTH", "32").parse()?,
         value("UZU_TEST_RAM_MIB", "8192").parse()?,
+        std::env::var("UZU_TEST_SHARED_MIB").ok().map(|n| n.parse()).transpose()?,
         value("UZU_TEST_DISK_GIB", "32").parse()?,
         true,
         false,

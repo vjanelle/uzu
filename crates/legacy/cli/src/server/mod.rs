@@ -6,6 +6,7 @@ mod error;
 mod log;
 mod pool;
 mod request_info;
+mod shared_prefix;
 mod web_search;
 
 pub mod chat_completions;

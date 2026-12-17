@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -111,7 +112,19 @@ class Client:
             time.sleep(0.025)
         raise RuntimeError("Timed out waiting for metrics")
 
-    def chat(self, messages, source, *, openai=False, stream=False, tools=False, limit=96):
+    def chat(
+        self,
+        messages,
+        source,
+        *,
+        openai=False,
+        stream=False,
+        tools=False,
+        limit=96,
+        instructions=None,
+        session=None,
+        function=None,
+    ):
         body = {
             "model": "local",
             "messages": messages,
@@ -119,6 +132,25 @@ class Client:
             "temperature": 0,
             "stream": stream,
         }
+        if instructions:
+            if openai:
+                body["messages"] = [{"role": "system", "content": instructions}, *messages]
+            else:
+                body["system"] = instructions
+        if session:
+            body["metadata"] = {"user_id": json.dumps({"session_id": session})}
+        if function:
+            body["tools"] = (
+                [{"type": "function", "function": function}]
+                if openai
+                else [
+                    {
+                        "name": function["name"],
+                        "description": function["description"],
+                        "input_schema": function["parameters"],
+                    }
+                ]
+            )
         if openai:
             body["enable_thinking"] = False
             if tools:
@@ -217,7 +249,7 @@ class Client:
 
 
 @contextmanager
-def server(binary, home, model, key, ram, disk):
+def server(binary, home, model, key, ram, disk, shared_mib=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
@@ -232,6 +264,8 @@ def server(binary, home, model, key, ram, disk):
         "UZU_TEST_RAM_MIB": str(ram),
         "UZU_TEST_DISK_GIB": str(disk),
     }
+    if shared_mib is not None:
+        env["UZU_TEST_SHARED_MIB"] = str(shared_mib)
     start = time.monotonic()
     process = subprocess.Popen(
         [
@@ -469,10 +503,80 @@ def run(binary, model, home):
     report("complete", cold_reads="unverified")
 
 
+def shared_prompts(binary, model, home):
+    """Test reuse across independent sessions without echoing any saved turn."""
+    key = os.urandom(24).hex()
+    function = copy.deepcopy(TOOL["function"])
+    function["description"] += " Synthetic tool documentation." * 1000
+    instructions = " Follow the instructions in the request." * 400
+    prompt = [user("Do not call tools. Reply with only OK.")]
+    common = {"function": function, "instructions": instructions}
+    with server(binary, home, model, key, 8192, 4) as client:
+        first, cold = client.chat(prompt, "fresh", session=str(uuid.uuid4()), **common)
+        answer, warm = client.chat(prompt, "shared_ram", session=str(uuid.uuid4()), stream=True, **common)
+        check(first == answer and warm["input"] == cold["input"], "Shared reply changed")
+        check(4000 < warm["cached"] < cold["input"], "Unexpected shared token count")
+        client.wait(lambda stats: stats["disk"]["written"] >= 1)
+        _, partial = client.chat(
+            [user("Reply only YES without tools.")],
+            "shared_ram",
+            session=str(uuid.uuid4()),
+            function=function,
+            instructions="Different instructions.",
+        )
+        check(3000 < partial["cached"] < warm["cached"], "Expected only matching tools")
+        _, static = client.chat(
+            prompt,
+            "shared_ram",
+            session=str(uuid.uuid4()),
+            function=function,
+            instructions=instructions + " Dynamic project note.",
+        )
+        check(partial["cached"] < static["cached"] < warm["cached"], "Expected shared system prefix")
+        client.chat(prompt, "fresh", openai=True, **common)
+        client.chat(prompt, "shared_ram", openai=True, stream=True, **common)
+        altered = dict(function, name="other_function")
+        client.chat(prompt, "fresh", function=altered, instructions=instructions)
+        report("shared", **client.stats()["shared_prefix"])
+    with server(binary, home, model, key, 8192, 4) as client:
+        answer, disk = client.chat(prompt, "shared_disk", session=str(uuid.uuid4()), **common)
+        check(answer == first and disk["cached"] == warm["cached"], "Shared disk mismatch")
+        client.chat(prompt, "shared_ram", session=str(uuid.uuid4()), **common)
+    with server(binary, home, model, key, 8192, 0) as client:
+        client.chat(prompt, "fresh", session=str(uuid.uuid4()), **common)
+        before = client.stats()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            parallel = [
+                workers.submit(client.chat, prompt, "shared_ram", session=str(uuid.uuid4()), **common)
+                for _ in range(2)
+            ]
+            for future in parallel:
+                reply, row = future.result()
+                check(reply == first and row["cached"] == warm["cached"], "Concurrent reuse mismatch")
+        after = client.stats()
+        rows = after["history"][len(before["history"]) :]
+        check(
+            len(rows) == 2
+            and all(row["cache_source"] == "shared_ram" and row["cached"] == warm["cached"] for row in rows),
+            "Missing concurrent hits",
+        )
+        check(
+            after["shared_prefix"]["hits"] == before["shared_prefix"]["hits"] + 2,
+            "Concurrent hit count mismatch",
+        )
+    with server(binary, home, model, key, 8192, 0, shared_mib=0) as client:
+        check(client.stats()["shared_prefix"] is None, "Sharing should be off")
+        fresh, _ = client.chat(prompt, "fresh", session=str(uuid.uuid4()), **common)
+        client.chat(prompt, "fresh", session=str(uuid.uuid4()), **common)
+        check(fresh == first, "Different greedy reply without cache")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--shared-only", action="store_true", help="Test shared system and tool prefixes")
     args = parser.parse_args()
     check(args.model.is_dir(), "Use a local model")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as temp:
-        run(test_binary(), args.model.resolve(), temp)
+        test = shared_prompts if args.shared_only else run
+        test(test_binary(), args.model.resolve(), temp)

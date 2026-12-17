@@ -19,7 +19,7 @@ use super::{
     identity::{History, HistoryKey},
 };
 use crate::server::{
-    pool::{IdleCharge, Lease, Pool},
+    pool::{IdleCharge, Lease, Pool, SharedCharge},
     state::ChatSlot,
 };
 
@@ -74,6 +74,117 @@ impl DiskCache {
         let pool = Arc::get_mut(pool).expect("attach before admission");
         pool.before_evict(ChatSlot::track_eviction);
         pool.on_evict(move |slot, bytes| disk.try_save(slot, bytes));
+    }
+
+    /// Shared instructions use the same reader, writer and space limits as chat
+    /// snapshots, with a separate authenticated namespace.
+    pub fn load_prompt(
+        &self,
+        namespace: &[u8; 32],
+        keys: &[(usize, [u8; 32])],
+        cancelled: &(dyn Fn() -> bool + Sync),
+        reserve: impl FnOnce(usize) -> Option<SharedCharge<ChatSlot>>,
+    ) -> Option<(usize, Vec<u8>, SharedCharge<ChatSlot>)> {
+        let _permit = self.0.reader.try_acquire().ok()?;
+        let headers = self.0.store.headers();
+        let (index, (id, header)) = keys.iter().enumerate().rev().find_map(|(i, (count, digest))| {
+            headers
+                .iter()
+                .find(|(_, h)| {
+                    h.namespace == *namespace
+                        && h.visible == *digest
+                        && h.message_count == *count as u64
+                        && h.metadata_len == 1
+                })
+                .map(|entry| (i, entry))
+        })?;
+        let start = Instant::now();
+        let mut pin = self.0.store.claim(*id)?.open(&self.0.store)?;
+        let len = usize::try_from(header.state_len).ok()?;
+        let charge = reserve(len)?;
+        let mut tag = [0];
+        pin.read_exact(&mut tag).ok()?;
+        if tag != [1] {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        for chunk in bytes.chunks_mut(8 << 20) {
+            if cancelled() {
+                return None;
+            }
+            pin.read_exact(chunk).ok()?;
+        }
+        if pin.read(&mut tag).ok()? != 0 {
+            return None;
+        }
+        let _ = pin.mark_used();
+        self.0.counters.lock().unwrap().read_time += start.elapsed();
+        Some((index, bytes, charge))
+    }
+
+    pub fn save_prompt(
+        &self,
+        namespace: [u8; 32],
+        key: (usize, [u8; 32]),
+        bytes: Arc<Vec<u8>>,
+    ) {
+        let (count, digest) = key;
+        if self.0.store.headers().iter().any(|(_, h)| h.namespace == namespace && h.visible == digest) {
+            return;
+        }
+        let Some(permit) = self
+            .0
+            .writer
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .filter(|_| self.0.deadline.get().is_none() && bytes.len() <= self.0.outgoing_limit)
+        else {
+            self.0.counters.lock().unwrap().skipped += 1;
+            return;
+        };
+        let job = WriteJob {
+            disk: self.clone(),
+            _permit: permit,
+        };
+        self.0.counters.lock().unwrap().outgoing_bytes = bytes.len();
+        if std::thread::Builder::new()
+            .name("prompt-save".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let disk = &job.disk;
+                let store = &disk.0.store;
+                let len = bytes.len() as u64 + 1;
+                let header = Header {
+                    namespace,
+                    visible: digest,
+                    complete: digest,
+                    state: digest,
+                    message_count: count as u64,
+                    metadata_len: 1,
+                    state_len: len - 1,
+                };
+                let result = store.put(&header, len, |out| {
+                    let mut out = TimedWriter(disk, out);
+                    out.write_all(&[1])?;
+                    for chunk in bytes.chunks(8 << 20) {
+                        out.write_all(chunk)?;
+                    }
+                    Ok(())
+                });
+                let mut counters = disk.0.counters.lock().unwrap();
+                counters.write_time += start.elapsed();
+                if result.is_ok() {
+                    counters.written += 1;
+                    counters.bytes_written += header.encoded_len(len).unwrap();
+                } else {
+                    counters.skipped += 1;
+                }
+            })
+            .is_err()
+        {
+            self.0.counters.lock().unwrap().skipped += 1;
+        }
     }
 
     pub fn track(
