@@ -59,6 +59,11 @@ pub trait Instance:
         StreamMetrics = StreamMetrics,
     >
 {
+    /// Stable identity of the active snapshot layout. Unsupported backends opt out.
+    fn snapshot_layout(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     fn with_config(
         &self,
         config: ChatConfig,

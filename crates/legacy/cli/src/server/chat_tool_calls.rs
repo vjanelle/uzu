@@ -220,6 +220,51 @@ pub fn withhold_stream_text(
     has_tools && (trimmed.is_empty() || trimmed.starts_with('{'))
 }
 
+// Assemble exactly the deltas sent for each OpenAI call. A model call can
+// have a different identifier and different JSON types.
+#[derive(Default)]
+pub(super) struct WireDeltas(std::collections::BTreeMap<usize, OaiToolCall>);
+
+impl WireDeltas {
+    pub fn push(
+        &mut self,
+        delta: &OaiToolCall,
+    ) {
+        let index = delta.index.unwrap_or(self.0.len());
+        self.0
+            .entry(index)
+            .and_modify(|call| {
+                call.id.push_str(&delta.id);
+                call.function.name.push_str(&delta.function.name);
+                call.function.arguments.push_str(&delta.function.arguments);
+            })
+            .or_insert_with(|| delta.clone());
+    }
+
+    pub fn finish(self) -> Option<Vec<ToolCall>> {
+        self.0
+            .into_iter()
+            .enumerate()
+            .map(|(expected, (index, call))| {
+                let arguments = serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok()?;
+                if index != expected
+                    || call.id.is_empty()
+                    || call.function.name.is_empty()
+                    || !arguments.is_object()
+                    || arguments.get(uzu::session::chat::UNPARSED_ARGUMENTS_KEY).is_some()
+                {
+                    return None;
+                }
+                Some(ToolCall {
+                    identifier: Some(call.id),
+                    name: call.function.name,
+                    arguments: arguments.into(),
+                })
+            })
+            .collect()
+    }
+}
+
 pub struct ToolCallStreamer {
     id: String,
     announced: bool,

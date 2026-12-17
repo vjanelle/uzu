@@ -65,6 +65,23 @@ pub(super) fn message(
     Ok(msg)
 }
 
+// Both the JSON response and each complete input_json_delta come directly
+// from the finalized tool_use block. Exclude search and safeguard data.
+pub(super) fn wire_calls(msg: &Value) -> Option<Vec<shoji::types::basic::ToolCall>> {
+    msg["content"]
+        .as_array()?
+        .iter()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| {
+            Some(shoji::types::basic::ToolCall {
+                identifier: Some(b["id"].as_str()?.to_owned()),
+                name: b["name"].as_str()?.to_owned(),
+                arguments: b["input"].clone().into(),
+            })
+        })
+        .collect()
+}
+
 pub(super) fn search_message(
     id: &str,
     model: &str,

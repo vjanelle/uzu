@@ -188,6 +188,7 @@ pub async fn run_server(
             Pool::new(max_parallel, queue_depth, create)?
         };
         let state = ChatState {
+            routing: None,
             supports_token_count,
             pool,
             thinking_support,

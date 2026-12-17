@@ -173,12 +173,22 @@ async fn client(
     reviewer: Option<anthropic::Reviewer>,
     supports_token_count: bool,
 ) -> Client {
+    client_with_routes(pool, reviewer, supports_token_count, None).await
+}
+
+async fn client_with_routes(
+    pool: Arc<Pool<ChatSlot>>,
+    reviewer: Option<anthropic::Reviewer>,
+    supports_token_count: bool,
+    routing: Option<Arc<crate::server::disk_cache::identity::Routing>>,
+) -> Client {
     let server = rocket::build()
         .manage(ChatState {
             pool,
             supports_token_count,
             thinking_support: ThinkingSupport::Unsupported,
             prefix_cache: true,
+            routing,
         })
         .manage(ServerState {
             model_name: "local".into(),
@@ -346,6 +356,25 @@ mod isolation {
                     + 'a,
             >,
         > {
+            if input.last().and_then(ChatMessage::text).as_deref() == Some("call") {
+                use chat_message::{Output, ToolCallState};
+                let first = Output {
+                    tool_calls: vec![ToolCallState::Candidate(
+                        "<function=read>\n<parameter=limit>\n5\n</parameter>\n".into(),
+                    )],
+                    ..Default::default()
+                };
+                let last = Output {
+                    tool_calls: vec![ToolCallState::Finished(shoji::types::basic::ToolCall {
+                        identifier: Some("sampled".into()),
+                        name: "read".into(),
+                        arguments: json!({"limit":"5"}).into(),
+                    })],
+                    finish_reason: Some(ChatReplyFinishReason::ToolCalls),
+                    ..Default::default()
+                };
+                return Box::pin(NoMetricsStream::new(futures_util::stream::iter([Ok(first), Ok(last)])));
+            }
             Box::pin(NoMetricsStream::new(futures_util::stream::once(async move {
                 if let Some(reviews) = &self.reviews {
                     if input[0].role == (shoji::types::session::chat::ChatRole::System {}) {
@@ -497,6 +526,171 @@ mod isolation {
                 assert_eq!(history[1].reasoning().as_deref(), Some("stored reasoning"));
             }
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn disk_cache_routes_capture_typed_tool_calls() {
+        use crate::server::disk_cache::{DiskStore, identity::Routing};
+        use shoji::types::basic::ToolCall;
+        let temp = tempfile::tempdir().unwrap();
+        let routing = Arc::new(Routing {
+            store: Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
+            openai: [1; 32],
+            anthropic: [2; 32],
+        });
+        for anthropic in [true, false] {
+            for stream in [true, false] {
+                let pool = pool(1, 0).await;
+                let client = client_with_routes(pool.clone(), None, true, Some(routing.clone())).await;
+                let schema = json!({"type":"object","properties":{"limit":{"type":"integer"}}});
+                let (path, tool) = if anthropic {
+                    ("/v1/messages", json!({"name":"read","input_schema":schema}))
+                } else {
+                    ("/v1/chat/completions", json!({"type":"function","function":{"name":"read","parameters":schema}}))
+                };
+                let body = json!({"model":"local","messages":[{"role":"user","content":"call"}],
+                    "tools":[tool],"stream":stream,"max_tokens":32});
+                let reply = client.post(path).json(&body).dispatch().await;
+                assert_eq!(reply.status(), Status::Ok);
+                let payload = reply.into_string().await.unwrap();
+                let (id, args) = if stream {
+                    let mut id = String::new();
+                    let mut args = String::new();
+                    for line in payload.lines().filter_map(|s| s.strip_prefix("data:")) {
+                        let Ok(data) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        if anthropic {
+                            id.push_str(data["content_block"]["id"].as_str().unwrap_or_default());
+                            args.push_str(data["delta"]["partial_json"].as_str().unwrap_or_default());
+                        } else {
+                            let call = &data["choices"][0]["delta"]["tool_calls"][0];
+                            id.push_str(call["id"].as_str().unwrap_or_default());
+                            args.push_str(call["function"]["arguments"].as_str().unwrap_or_default());
+                        }
+                    }
+                    (id, serde_json::from_str(&args).unwrap())
+                } else {
+                    let data: Value = serde_json::from_str(&payload).unwrap();
+                    if anthropic {
+                        let call = &data["content"][0];
+                        (call["id"].as_str().unwrap().to_owned(), call["input"].clone())
+                    } else {
+                        let call = &data["choices"][0]["message"]["tool_calls"][0];
+                        (
+                            call["id"].as_str().unwrap().to_owned(),
+                            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+                        )
+                    }
+                };
+                assert_eq!(args, json!({"limit":5}));
+                let slot = pool.reserve().unwrap().await;
+                let saved = slot.session().await.unwrap().messages().await;
+                let (key, record) = slot.saved_history().unwrap();
+                assert!(
+                    key.namespace
+                        == if anthropic {
+                            [2; 32]
+                        } else {
+                            [1; 32]
+                        }
+                );
+                if !anthropic && stream {
+                    assert_ne!(saved.last().unwrap().tool_calls()[0].identifier.as_ref(), Some(&id));
+                }
+                let mut echoed = saved[..saved.len() - 1].to_vec();
+                echoed.push(ChatMessage::assistant().with_tool_call(ToolCall {
+                    identifier: Some(id.clone()),
+                    name: "read".into(),
+                    arguments: args.into(),
+                }));
+                echoed.push(
+                    ChatMessage::tool()
+                        .with_block(crate::server::chat_tool_calls::tool_call_result_block(&id, "ok".into())),
+                );
+                assert!(record.matches_history(&echoed, None, &saved));
+                echoed[0] = ChatMessage::developer();
+                assert!(!record.matches_history(&echoed, None, &saved));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn disk_cache_admission_checks_both_indexes_before_reuse() {
+        use crate::server::{
+            dashboard::{Api, CacheStatus},
+            disk_cache::{
+                DiskStore, Header,
+                identity::{self, Routing},
+            },
+            request_info::ServerKey,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(DiskStore::open_for_test(&root.path().join("cache"), 1 << 20, [7; 32]).unwrap());
+        let backend = instance(Echo::default()).await;
+        let key = ServerKey::new(None).unwrap();
+        let address = "127.0.0.1".parse().unwrap();
+        assert!(!identity::eligible(&backend, &key, address));
+        assert!(identity::namespace(&backend, &key, Api::OpenAI, store.lookup_key()).is_err());
+        assert!(Routing::new(&backend, &key, address, store.clone()).is_err());
+        let routing = Routing {
+            store: store.clone(),
+            openai: [1; 32],
+            anthropic: [2; 32],
+        };
+        let chat_pool = Pool::with_cache(1, 0, 3, |_| Some(1), move || ChatSlot::new(backend.clone(), false)).unwrap();
+        let id = Some("same session");
+        let route = async |messages: &[ChatMessage]| {
+            chat_pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&routing))
+        };
+        let start = vec![ChatMessage::user().with_text("start".into())];
+        let (slot, _) = route(&start).await;
+        let (session, input) = slot.prepare_chat(start.clone(), id, true).await.unwrap();
+        session.reply(input, Default::default()).await.unwrap();
+        slot.complete(Some(&ChatReplyFinishReason::Length), Some(vec![]));
+        assert!(slot.saved_history().is_none());
+        slot.complete(Some(&ChatReplyFinishReason::Stop), Some(vec![]));
+        let (key, history) = slot.saved_history().unwrap();
+        let saved = slot.snapshot_session().unwrap().messages().await;
+        drop(slot);
+        let mut incoming = start;
+        incoming.push(ChatMessage::assistant().with_text("start".into()));
+        incoming.push(ChatMessage::user().with_text("more".into()));
+        let (slot, status) = route(&incoming).await;
+        assert!(status == CacheStatus::Matched && slot.disk_candidate().is_none());
+        drop(slot);
+        let mut second = saved.clone();
+        second[1] = ChatMessage::assistant().with_reasoning("different".into()).with_text("start".into());
+        let disk_key = history.key(&second, &key.namespace).unwrap();
+        let header = Header {
+            namespace: key.namespace,
+            visible: disk_key.visible,
+            complete: disk_key.complete,
+            state: [6; 32],
+            message_count: 2,
+            metadata_len: 1,
+            state_len: 1,
+        };
+        store.put(&header, 2, |out| out.write_all(&[1; 2])).unwrap();
+        let file_id = store.headers()[0].0;
+        let pin = store.try_pin(file_id).unwrap();
+        let (miss, status) = route(&incoming).await;
+        assert!(status != CacheStatus::Matched && miss.disk_candidate().is_none());
+        assert!(miss.saved_history().is_none());
+        drop(miss);
+        drop(pin);
+        let empty = pool(1, 0).await;
+        let (fresh, _) = empty.admit().unwrap().await.route(&incoming, id, true, Api::Anthropic, Some(&routing));
+        assert!(fresh.disk_candidate() == Some((key.namespace, file_id)));
+        assert!(!history.matches_candidate(&incoming, id, &saved, disk_key));
+        assert!(history.matches_candidate(&incoming, id, &second, disk_key));
+        // This backend cannot validate a token continuation. Keep the original request.
+        let unsupported = fresh.fresh_session().await.unwrap();
+        let original = fresh.install_restored(unsupported, history, disk_key, incoming.clone(), id).unwrap_err();
+        assert_eq!(original, incoming);
+        assert!(fresh.snapshot_session().is_none());
     }
 
     #[tokio::test]

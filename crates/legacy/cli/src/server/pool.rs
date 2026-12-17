@@ -122,10 +122,19 @@ impl<T> Admission<T> {
         self,
         mut rank: impl FnMut(&T) -> Option<K>,
     ) -> Lease<T> {
+        self.select(|idle| {
+            idle.iter().enumerate().filter_map(|(i, (slot, _))| rank(slot).map(|key| (key, i))).max().map(|(_, i)| i)
+        })
+    }
+
+    // The selector can check all idle branches before it chooses a slot.
+    pub(super) fn select(
+        self,
+        select: impl FnOnce(&[(T, usize)]) -> Option<usize>,
+    ) -> Lease<T> {
         let idle = {
             let mut slots = self.pool.slots.lock().unwrap();
-            let best = slots.idle.iter().enumerate().filter_map(|(i, (slot, _))| rank(slot).map(|key| (key, i))).max();
-            best.map(|(_, index)| {
+            select(&slots.idle).map(|index| {
                 let (value, weight) = slots.idle.remove(index);
                 slots.used -= weight;
                 value

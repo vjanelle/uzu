@@ -151,6 +151,7 @@ pub async fn messages(
     let mut reviewer = reviewer.inner().clone();
     let turn = dashboard.queue(Api::Anthropic);
     let prefix_cache = chat.prefix_cache;
+    let routing = chat.routing.clone();
     // Establish the branch before spawning. Task scheduling can reorder turns.
     let history = reviewer
         .as_ref()
@@ -168,7 +169,13 @@ pub async fn messages(
             run_search(provider, search, input.model, turn, output).await;
             return;
         }
-        let (slot, cache) = admission.chat(&input.messages, input.session.as_deref(), prefix_cache);
+        let (slot, cache) = admission.route(
+            &input.messages,
+            input.session.as_deref(),
+            prefix_cache,
+            Api::Anthropic,
+            routing.as_deref(),
+        );
         let slot = Arc::new(slot);
         let mut turn = turn;
         turn.cache = Some(cache);
@@ -274,6 +281,9 @@ async fn generate(
     }
     turn.finish(Some(&reply.stats));
     out.finish(&msg);
+    if !out.sender.is_closed() && slot.capturing() {
+        slot.complete(reply.finish_reason.as_ref(), response::wire_calls(&msg));
+    }
     Ok(())
 }
 

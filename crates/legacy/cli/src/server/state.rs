@@ -3,17 +3,29 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, OnceCell};
 use uzu::{
     session::chat::{ChatInstance, ChatSession, ChatSessionError},
-    types::session::chat::ChatMessage,
+    types::{
+        basic::ToolCall,
+        session::chat::{ChatContentBlock, ChatMessage, ChatReplyFinishReason},
+    },
 };
 
 use super::{
     chat_completions::{extends_history, prepare_input},
-    dashboard::CacheStatus,
+    dashboard::{Api, CacheStatus},
+    disk_cache::identity::{Candidates, History, HistoryKey, Routing},
     pool::{Admission, Lease},
 };
 
 pub struct ServerState {
     pub model_name: String,
+}
+
+struct Route {
+    namespace: [u8; 32],
+    history: History,
+    // None from preparation until a successful response completes.
+    ready: Option<HistoryKey>,
+    disk_candidate: Option<[u8; 32]>,
 }
 
 // ChatInstance shares the weights. Each slot creates its own contexts on first use.
@@ -22,6 +34,7 @@ pub(super) struct ChatSlot {
     measure_energy: bool,
     chat: OnceCell<ChatSession>,
     session_id: StdMutex<Option<String>>,
+    route: StdMutex<Option<Route>>,
     pub review: Arc<Mutex<OnceCell<ChatSession>>>,
 }
 
@@ -35,6 +48,7 @@ impl ChatSlot {
             measure_energy,
             chat: OnceCell::new(),
             session_id: StdMutex::default(),
+            route: StdMutex::default(),
             review: Arc::default(),
         }
     }
@@ -43,6 +57,9 @@ impl ChatSlot {
         // The permission model resets on every call. Do not retain its prompt or
         // allocate a separate idle review cache for every conversation.
         self.review.try_lock().ok()?.take();
+        if self.route.lock().unwrap().as_ref().is_some_and(|route| route.ready.is_none()) {
+            return Some(0);
+        }
         let Some(chat) = self.chat.get() else {
             return Some(0);
         };
@@ -53,7 +70,87 @@ impl ChatSlot {
     }
 
     pub async fn session(&self) -> Result<&ChatSession, ChatSessionError> {
-        self.chat.get_or_try_init(|| ChatSession::with_instance_and_energy(&self.instance, self.measure_energy)).await
+        self.chat.get_or_try_init(|| self.fresh_session()).await
+    }
+
+    pub async fn fresh_session(&self) -> Result<ChatSession, ChatSessionError> {
+        ChatSession::with_instance_and_energy(&self.instance, self.measure_energy).await
+    }
+
+    pub fn snapshot_session(&self) -> Option<&ChatSession> {
+        self.chat.get()
+    }
+
+    pub fn disk_candidate(&self) -> Option<([u8; 32], [u8; 32])> {
+        let guard = self.route.lock().unwrap();
+        let route = guard.as_ref()?;
+        Some((route.namespace, route.disk_candidate?))
+    }
+
+    // The worker must authenticate and check the history before allocation.
+    // Publish only a session that accepted the rendered continuation.
+    pub fn install_restored(
+        &self,
+        session: ChatSession,
+        history: History,
+        key: HistoryKey,
+        incoming: Vec<ChatMessage>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<ChatMessage>, Vec<ChatMessage>> {
+        let mut guard = self.route.lock().unwrap();
+        let Some(route) = guard.as_mut() else {
+            return Err(incoming);
+        };
+        if route.disk_candidate.take().is_none() || route.namespace != key.namespace || self.chat.get().is_some() {
+            return Err(incoming);
+        }
+        let suffix = session.validate_continuation(incoming, |messages, saved| {
+            history.matches_candidate(messages, session_id, saved, key)
+        })?;
+        // An admitted request owns this fresh slot until generation and review finish.
+        assert!(self.chat.set(session).is_ok());
+        route.history = history;
+        Ok(suffix)
+    }
+
+    pub fn saved_history(&self) -> Option<(HistoryKey, History)> {
+        let guard = self.route.lock().unwrap();
+        let route = guard.as_ref()?;
+        Some((route.ready?, route.history.clone()))
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.route.lock().unwrap().is_some()
+    }
+
+    pub fn complete(
+        &self,
+        reason: Option<&ChatReplyFinishReason>,
+        calls: Option<Vec<ToolCall>>,
+    ) {
+        let Some(calls) = calls else {
+            return;
+        };
+        if !matches!(reason, Some(ChatReplyFinishReason::Stop | ChatReplyFinishReason::ToolCalls))
+            || (matches!(reason, Some(ChatReplyFinishReason::ToolCalls)) && calls.is_empty())
+        {
+            return;
+        }
+        let mut guard = self.route.lock().unwrap();
+        let Some(route) = guard.as_mut() else {
+            return;
+        };
+        if let Some(chat) = self.chat.get() {
+            route.disk_candidate = None;
+            route.ready = chat
+                .try_with_messages(|saved| {
+                    if !route.history.record(saved, calls) {
+                        return None;
+                    }
+                    route.history.key(saved, &route.namespace)
+                })
+                .flatten();
+        }
     }
 
     pub async fn prepare_chat(
@@ -64,6 +161,28 @@ impl ChatSlot {
     ) -> Result<(&ChatSession, Vec<ChatMessage>), ChatSessionError> {
         let fresh = self.chat.get().is_none();
         let session = self.session().await?;
+        if self.capturing() {
+            if fresh {
+                return Ok((session, messages));
+            }
+            // Run the full comparison and Hanashi check outside the pool lock.
+            let result = {
+                let mut guard = self.route.lock().unwrap();
+                let route = guard.as_mut().unwrap();
+                let key = route.ready.take();
+                session.validate_continuation(messages, |incoming, saved| {
+                    key.is_some() && route.history.matches_history(incoming, session_id, saved)
+                })
+            };
+            return match result {
+                Ok(suffix) => Ok((session, suffix)),
+                Err(original) => {
+                    self.route.lock().unwrap().as_mut().unwrap().history = History::new(session_id);
+                    session.reset().await?;
+                    Ok((session, original))
+                },
+            };
+        }
         // Recheck identity and history before restoring omitted reasoning.
         // A new slot already has empty model state.
         let same_session = self.session_id.lock().unwrap().as_deref() == session_id;
@@ -80,6 +199,58 @@ impl ChatSlot {
 }
 
 impl Admission<ChatSlot> {
+    pub fn route(
+        self,
+        messages: &[ChatMessage],
+        session_id: Option<&str>,
+        prefix_cache: bool,
+        api: Api,
+        routing: Option<&Routing>,
+    ) -> (Lease<ChatSlot>, CacheStatus) {
+        let Some(routing) = routing.filter(|_| prefix_cache) else {
+            return self.chat(messages, session_id, prefix_cache);
+        };
+        if messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, ChatContentBlock::Image { .. } | ChatContentBlock::Audio { .. }))
+        {
+            return self.chat(messages, session_id, prefix_cache);
+        }
+        let namespace = routing.namespace(api);
+        let mut candidates = Candidates::new(messages, session_id, &namespace);
+        let mut status = CacheStatus::NoIdleMatch;
+        let slot = self.select(|idle| {
+            // Only fixed-size keys are inspected while the idle pool is locked.
+            routing.include_disk(&mut candidates);
+            let key = |slot: &ChatSlot| slot.route.lock().unwrap().as_ref().and_then(|r| r.ready);
+            for (slot, _) in idle {
+                if let Some(key) = key(slot) {
+                    candidates.ram(key);
+                }
+            }
+            idle.iter()
+                .enumerate()
+                .filter_map(|(i, (slot, _))| {
+                    let key = key(slot)?;
+                    candidates.accepts(key).then_some((key.message_count, i))
+                })
+                .max()
+                .map(|(_, i)| i)
+        });
+        if slot.capturing() {
+            status = CacheStatus::Matched;
+        } else {
+            *slot.route.lock().unwrap() = Some(Route {
+                namespace,
+                history: History::new(session_id),
+                ready: None,
+                disk_candidate: candidates.longest(),
+            });
+        }
+        (slot, status)
+    }
+
     pub fn chat(
         self,
         messages: &[ChatMessage],
@@ -93,7 +264,7 @@ impl Admission<ChatSlot> {
         // Only a complete prefix may consume an existing conversation.
         let mut status = CacheStatus::NoIdleMatch;
         let slot = self.lease(|slot| {
-            if slot.session_id.lock().unwrap().as_deref() != session_id {
+            if slot.capturing() || slot.session_id.lock().unwrap().as_deref() != session_id {
                 return None;
             }
             slot.chat.get()?.try_with_messages(|history| {

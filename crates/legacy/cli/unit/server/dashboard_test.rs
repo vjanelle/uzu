@@ -162,6 +162,7 @@ async fn dashboard_shell_is_static_and_metrics_require_the_server_key() {
             .manage(ServerKey::new(Some("secret".into())).unwrap())
             .manage(Dashboard::new("private-model".into(), None, true, false))
             .manage(ChatState {
+                routing: None,
                 pool: crate::server::pool::Pool::with_cache(1, 0, 1024, |_| None, || panic!("unexpected inference"))
                     .unwrap(),
                 supports_token_count: true,

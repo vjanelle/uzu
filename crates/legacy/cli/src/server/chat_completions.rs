@@ -31,12 +31,13 @@ use crate::{
     server::{
         ServerState,
         chat_tool_calls::{
-            OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
-            coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
-            to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
+            OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, WireDeltas, backfill_tool_result_names,
+            choose_tools, coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text,
+            reply_tool_calls, to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
         },
         content_part::{OaiContentPart, deserialize_message_content},
         dashboard::{Api, Dashboard},
+        disk_cache::identity::Routing,
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
         pool::{Pool, Reservation},
         request_info::RequestInfo,
@@ -46,6 +47,7 @@ use crate::{
 };
 
 pub struct ChatState {
+    pub(super) routing: Option<Arc<Routing>>,
     pub(super) pool: Arc<Pool<ChatSlot>>,
     pub(super) supports_token_count: bool,
     pub thinking_support: ThinkingSupport,
@@ -814,8 +816,8 @@ pub(super) async fn prepare_input(
 fn send_response(
     sender: &mpsc::UnboundedSender<Vec<u8>>,
     response: &ChatCompletionResponse,
-) {
-    let _ = sender.send(serde_json::to_vec(response).unwrap_or_default());
+) -> bool {
+    serde_json::to_vec(response).is_ok_and(|bytes| sender.send(bytes).is_ok())
 }
 
 /// Cancels the turn and waits for it to wind down before the caller releases
@@ -828,6 +830,7 @@ pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
 
 async fn run_blocking(
     reservation: Reservation<ChatSlot>,
+    routing: Option<Arc<Routing>>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -844,7 +847,7 @@ async fn run_blocking(
             log.fail("client disconnected");
             return;
         },
-        admission = reservation => admission.chat(&messages, None, prefix_cache),
+        admission = reservation => admission.route(&messages, None, prefix_cache, Api::OpenAI, routing.as_deref()),
     };
     log.turn.cache = Some(cache);
     log.turn.activate();
@@ -947,11 +950,18 @@ async fn run_blocking(
         }],
         usage: usage_from_stats(&reply.stats, prefix_cache),
     };
-    send_response(&sender, &response);
+    if send_response(&sender, &response) && slot.capturing() {
+        let mut wire = WireDeltas::default();
+        for call in response.choices[0].message.tool_calls.iter().flatten() {
+            wire.push(call);
+        }
+        slot.complete(reply.finish_reason.as_ref(), wire.finish());
+    }
 }
 
 async fn run_stream(
     reservation: Reservation<ChatSlot>,
+    routing: Option<Arc<Routing>>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -968,7 +978,7 @@ async fn run_stream(
             log.fail("client disconnected");
             return;
         },
-        admission = reservation => admission.chat(&messages, None, prefix_cache),
+        admission = reservation => admission.route(&messages, None, prefix_cache, Api::OpenAI, routing.as_deref()),
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     log.turn.cache = Some(cache);
@@ -1006,6 +1016,8 @@ async fn run_stream(
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
     let mut emitted_tool_calls = 0usize;
+    let mut wire = slot.capturing().then(WireDeltas::default);
+    let mut terminal = None;
     let mut tool_call_streamers: HashMap<usize, ToolCallStreamer> = HashMap::new();
     let mut final_text = String::new();
     let mut finish_reason = "stop".to_string();
@@ -1115,6 +1127,9 @@ async fn run_stream(
                         },
                     };
                     for delta in deltas {
+                        if let Some(wire) = &mut wire {
+                            wire.push(&delta);
+                        }
                         let sent = sender.send(Event::data(chunk_json(
                             &id,
                             &model,
@@ -1162,6 +1177,9 @@ async fn run_stream(
                         },
                         None => oai_tool_call(Some(index), &call),
                     };
+                    if let Some(wire) = &mut wire {
+                        wire.push(&delta);
+                    }
                     let sent = sender.send(Event::data(chunk_json(
                         &id,
                         &model,
@@ -1180,6 +1198,7 @@ async fn run_stream(
                     }
                 }
 
+                terminal = reply.finish_reason.clone();
                 if let Some(reason) = &reply.finish_reason {
                     finish_reason = map_finish_reason(reason);
                 }
@@ -1258,7 +1277,13 @@ async fn run_stream(
             Some(usage),
         )));
     }
-    let _ = sender.send(Event::data("[DONE]"));
+    if sender.send(Event::data("[DONE]")).is_ok()
+        && !errored
+        && !final_had_candidates
+        && let Some(wire) = wire
+    {
+        slot.complete(terminal.as_ref(), wire.finish());
+    }
 }
 
 #[allow(private_interfaces)]
@@ -1351,6 +1376,7 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_stream(
                 reservation,
+                chat.routing.clone(),
                 messages,
                 config,
                 id,
@@ -1370,6 +1396,7 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_blocking(
                 reservation,
+                chat.routing.clone(),
                 messages,
                 config,
                 id,

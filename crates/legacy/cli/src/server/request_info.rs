@@ -18,6 +18,25 @@ impl ServerKey {
         Ok(Self(key))
     }
 
+    pub(super) fn permits_disk(
+        &self,
+        address: std::net::IpAddr,
+    ) -> bool {
+        self.0.is_some() || address.is_loopback()
+    }
+
+    pub(super) fn cache_domain(
+        &self,
+        key: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new_keyed(key);
+        match &self.0 {
+            Some(credential) => hash.update(b"uzu/credential/v1").update(credential.as_bytes()),
+            None => hash.update(b"uzu/loopback/v1"),
+        };
+        *hash.finalize().as_bytes()
+    }
+
     fn accepts(
         &self,
         request: &Request<'_>,

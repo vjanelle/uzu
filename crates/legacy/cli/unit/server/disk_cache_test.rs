@@ -446,3 +446,176 @@ fn disk_cache_skips_authenticated_header_without_metadata() {
     assert_eq!(store.headers().len(), 1);
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
+
+use super::identity::{Candidates, History, HistoryKey, fingerprint, scope};
+use crate::server::{
+    chat_tool_calls::{OaiFunctionCall, OaiToolCall, WireDeltas, tool_call_result_block},
+    dashboard::Api,
+    request_info::ServerKey,
+};
+use serde_json::json;
+use shoji::types::{basic::ToolCall, session::chat::ChatMessage};
+
+#[test]
+fn disk_cache_scope_and_branches() {
+    let credential = ServerKey::new(Some("synthetic".into())).unwrap();
+    let other = ServerKey::new(Some("changed".into())).unwrap();
+    let unkeyed = ServerKey::new(None).unwrap();
+    assert!(unkeyed.permits_disk("::1".parse().unwrap()));
+    assert!(!unkeyed.permits_disk("0.0.0.0".parse().unwrap()));
+    assert!(credential.permits_disk("0.0.0.0".parse().unwrap()));
+    let namespace = scope(&KEY, &credential, Api::Anthropic);
+    let wrong_credential = namespace == scope(&KEY, &other, Api::Anthropic);
+    let cross_api = namespace == scope(&KEY, &credential, Api::OpenAI);
+    assert!(namespace != scope(&KEY, &unkeyed, Api::Anthropic));
+
+    let id = Some("session-A");
+    let mut saved = vec![
+        ChatMessage::user().with_text("question".into()),
+        ChatMessage::assistant().with_reasoning("private".into()).with_text("answer".into()),
+    ];
+    let mut incoming = vec![
+        saved[0].clone(),
+        ChatMessage::assistant().with_text("answer".into()),
+        ChatMessage::user().with_text("more".into()),
+    ];
+    let record = History::new(id);
+    assert!(record.matches_history(&incoming, id, &saved));
+    let wrong_session = record.matches_history(&incoming, Some("session-B"), &saved);
+    assert!(!record.matches_history(&incoming, None, &saved));
+    assert!(!record.matches_history(&incoming[..2], id, &saved));
+    assert!(!record.matches_history(&incoming[..1], id, &saved));
+    let key = record.key(&saved, &namespace).unwrap();
+    let mut candidates = Candidates::new(&incoming, id, &namespace);
+    candidates.disk([1; 32], key);
+    assert_eq!(candidates.longest(), Some([1; 32]));
+    candidates.ram(key);
+    assert!(candidates.accepts(key));
+    saved[1] = ChatMessage::assistant().with_reasoning("different".into()).with_text("answer".into());
+    let other_key = record.key(&saved, &namespace).unwrap();
+    candidates.ram(other_key);
+    let ambiguous = candidates.accepts(key) || candidates.accepts(other_key) || candidates.longest().is_some();
+    assert!(!wrong_session && !wrong_credential && !cross_api && !ambiguous);
+    incoming[1] = ChatMessage::assistant().with_reasoning("edited".into()).with_text("answer".into());
+    assert!(!record.matches_history(&incoming, id, &saved));
+    incoming[0] = ChatMessage::user().with_text("edit".into());
+    assert!(HistoryKey::prefixes(&incoming, id, &namespace)[1].visible != other_key.visible);
+}
+
+#[test]
+fn disk_cache_anonymous_tool_echo() {
+    let call = |id: &str, args: &str| ToolCall {
+        identifier: Some(id.into()),
+        name: "read".into(),
+        arguments: shoji::types::basic::Value {
+            json: args.into(),
+        },
+    };
+    let mut deltas = WireDeltas::default();
+    for (id, name, args) in [("wire", "read", r#"{"limit":"#), ("", "", r#"5,"order":[1,2]}"#)] {
+        deltas.push(&OaiToolCall {
+            index: Some(0),
+            id: id.into(),
+            kind: "function".into(),
+            function: OaiFunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        });
+    }
+    let mut record = History::new(None);
+    let mut saved = vec![
+        ChatMessage::user().with_text("start".into()),
+        ChatMessage::assistant()
+            .with_reasoning("hidden".into())
+            .with_tool_call(call("sampled", r#"{"limit":"5","order":"[1,2]"}"#)),
+    ];
+    assert!(record.record(&saved, deltas.finish().unwrap()));
+    let result = |id: &str| ChatMessage::tool().with_block(tool_call_result_block(id, "ok".into()));
+    let echo = |id: &str, args: &str| {
+        vec![
+            saved[0].clone(),
+            ChatMessage::assistant().with_reasoning("hidden".into()).with_tool_call(call(id, args)),
+            result(id),
+        ]
+    };
+    let args = r#"{"limit":5,"order":[1,2]}"#;
+    let mut request = echo("wire", args);
+    let exact_echo = record.matches_history(&request, None, &saved);
+    let reordered = echo("wire", r#"{ "order": [1, 2], "limit": 5 }"#);
+    let reordered_object_keys = record.matches_history(&reordered, None, &saved);
+    assert!(exact_echo && reordered_object_keys);
+    assert!(HistoryKey::prefixes(&reordered, None, &KEY)[1].visible == record.key(&saved, &KEY).unwrap().visible);
+    let mut identified_echo = echo("different", args);
+    identified_echo[1].content.remove(0);
+    let id = Some("session-A");
+    let identified = History::new(id);
+    let key = identified.key(&saved, &KEY).unwrap();
+    assert!(identified.matches_history(&identified_echo, id, &saved));
+    assert!(HistoryKey::prefixes(&identified_echo, id, &KEY)[1].visible == key.visible);
+    identified_echo[1] = ChatMessage::assistant().with_tool_call(call("different", r#"{"limit":6,"order":[1,2]}"#));
+    assert!(!identified.matches_history(&identified_echo, id, &saved));
+    let changed_id = record.matches_history(&echo("sampled", args), None, &saved);
+    let changed_type = record.matches_history(&echo("wire", r#"{"limit":"5","order":[1,2]}"#), None, &saved);
+    assert!(!record.matches_history(&echo("wire", r#"{"limit":5,"order":[2,1]}"#), None, &saved));
+    request[1].content.remove(0);
+    let anonymous_omission = record.matches_history(&request, None, &saved);
+    assert!(!changed_id && !changed_type && !anonymous_omission);
+    request = echo("wire", args);
+    request[2] = result("sampled");
+    assert!(!record.matches_history(&request, None, &saved));
+    request = echo("wire", args);
+    saved.push(request[2].clone());
+    saved.push(ChatMessage::assistant().with_text("reply".into()));
+    assert!(record.record(&saved, vec![]));
+    request.push(saved[3].clone());
+    request.push(ChatMessage::user().with_text("again".into()));
+    let restored: History = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(restored.matches_history(&request, None, &saved));
+    request[1].metadata.values.insert("changed".into(), json!(true).into());
+    assert!(!restored.matches_history(&request, None, &saved));
+}
+
+#[test]
+fn disk_cache_local_content_and_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("speculator")).unwrap();
+    let files = [
+        "model.safetensors",
+        "config.json",
+        "tokenizer.json",
+        "encoding.json",
+        "speculator/model.safetensors",
+        "speculator/config.json",
+        "speculator/shapes.json",
+    ];
+    for name in files {
+        fs::write(root.join(name), b"fixture").unwrap();
+    }
+    let original = fingerprint(root, b"layout").unwrap();
+    for name in files {
+        fs::write(root.join(name), b"changed").unwrap();
+        assert!(fingerprint(root, b"layout").unwrap() != original);
+        fs::write(root.join(name), b"fixture").unwrap();
+    }
+    assert!(fingerprint(root, b"updated").unwrap() != original);
+    assert!(fingerprint(root, b"layout").unwrap() == original);
+    fs::remove_file(root.join("speculator/model.safetensors")).unwrap();
+    assert!(fingerprint(root, b"layout").is_err());
+}
+
+#[test]
+fn disk_cache_rejects_ambiguous_result_links() {
+    let call = ToolCall {
+        identifier: Some("same-id".into()),
+        name: "read".into(),
+        arguments: json!({}).into(),
+    };
+    let saved = vec![ChatMessage::assistant().with_tool_call(call.clone()).with_tool_call(call.clone())];
+    let mut incoming = saved.clone();
+    incoming.push(ChatMessage::tool().with_block(tool_call_result_block("same-id", "ok".into())));
+    let mut record = History::new(None);
+    assert!(!record.matches_history(&incoming, None, &saved));
+    assert!(!record.record(&saved, vec![call.clone(), call]));
+}

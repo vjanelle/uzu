@@ -266,6 +266,10 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 }
 
 impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
+    fn snapshot_layout(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(&(self.model.snapshot_layout()?, &self.config, self.max_context_length?)).ok()
+    }
+
     fn with_config(
         &self,
         config: ChatConfig,

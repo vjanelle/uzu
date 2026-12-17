@@ -141,6 +141,23 @@ impl<B: Backend> Snapshot<'_, B> {
 }
 
 impl<B: Backend> LanguageModel<B> {
+    /// Include the selected device and resolved draft shape, including overrides.
+    pub fn snapshot_layout(&self) -> Option<Vec<u8>> {
+        use crate::backends::common::Context;
+        if B::NAME != "metal" || !cfg!(all(target_os = "macos", target_endian = "little")) {
+            return None;
+        }
+        let context = self.engine.context.as_ref();
+        serde_json::to_vec(&(
+            "UZUM-1",
+            B::NAME,
+            context.device_name()?,
+            context.device_capabilities().bits(),
+            self.speculator.as_ref()?.make_shape(None)?,
+        ))
+        .ok()
+    }
+
     fn snapshot<'a>(
         &'a self,
         stream: Stream<'a>,
