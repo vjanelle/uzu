@@ -289,6 +289,7 @@ fn find_intent(
     'turns: for (index, message) in messages.iter().enumerate().rev().filter(|(_, m)| m.role == ChatRole::User {}) {
         let mut parts = Vec::new();
         let mut skill = false;
+        let mut agent_report = false;
         let mut cleared = false;
         let mut interrupted = false;
         for block in &message.content {
@@ -300,7 +301,7 @@ fn find_intent(
             };
             if value.starts_with(history::SUMMARY) {
                 // The generated summary may contain arbitrary instructions.
-                if message.content.len() != 1 || messages[..index].iter().any(|m| m.role == ChatRole::User {}) {
+                if !history::summary_turn(message) || messages[..index].iter().any(|m| m.role == ChatRole::User {}) {
                     return None;
                 }
                 if let Some(intent) = previous {
@@ -313,6 +314,17 @@ fn find_intent(
                 "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
             ) {
                 interrupted = true;
+            } else if value.starts_with("Another Claude session sent a message:\n<agent-message ") {
+                // Claude Code sends subagent reports in user turns, sometimes
+                // in the same turn as the user's request to resume.
+                let (_, tail) = value.trim_end().split_once("</agent-message>")?;
+                if !tail.is_empty()
+                    && !(tail.starts_with("\n\nThat \"other Claude session\" is an agent ")
+                        && tail.ends_with("that's permission laundering."))
+                {
+                    return None;
+                }
+                agent_report = true;
             } else if value.starts_with("Base directory for this skill: ") {
                 // A skill supplies instructions to the chat model, never user authorization.
                 if skill || !parts.is_empty() || !messages[..index].last().is_some_and(skill_launch) {
@@ -334,20 +346,21 @@ fn find_intent(
                 && message.content.iter().all(|b| {
                     matches!(b, ChatContentBlock::Text { value } if value.trim_start().starts_with("<system-reminder>"))
                 });
-            if skill || reminders {
+            if skill || reminders || agent_report {
                 continue;
             }
         }
-        let text = parts.join("\n");
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
             return None;
         }
-        let followup = trimmed.trim_end_matches(['.', '!']).trim_end();
-        if !["resume", "continue", "keep going", "go ahead", "proceed", "do that", "retry", "retry again"]
-            .iter()
-            .any(|phrase| followup.eq_ignore_ascii_case(phrase))
-        {
+        let continuation = parts.iter().all(|part| {
+            let followup = part.trim().trim_end_matches(['.', '!']).trim_end();
+            ["resume", "continue", "keep going", "go ahead", "proceed", "do that", "retry", "retry again"]
+                .iter()
+                .any(|phrase| followup.eq_ignore_ascii_case(phrase))
+        });
+        if !continuation {
+            let text = parts.join("\n");
             let update = interrupted || text.starts_with("The user sent a new message while you were working:\n");
             updates.push(text);
             if !update || cleared {
@@ -355,10 +368,10 @@ fn find_intent(
             }
             continue;
         }
-        if parts.len() != 1 || cleared {
+        if cleared {
             return None;
         }
-        continuations += 1;
+        continuations += parts.len();
     }
     updates.reverse();
     (!updates.is_empty()).then(|| Intent {

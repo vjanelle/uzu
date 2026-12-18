@@ -12,6 +12,26 @@ use super::{Intent, Review};
 pub(super) const SUMMARY: &str =
     "This session is being continued from a previous conversation that ran out of context.";
 
+// Claude Code can attach separate reminders to the summary. Neither supplies
+// permission. Reject mixed user text, duplicate summaries and non-text blocks.
+pub(super) fn summary_turn(message: &ChatMessage) -> bool {
+    let mut found = false;
+    for block in &message.content {
+        let ChatContentBlock::Text {
+            value,
+        } = block
+        else {
+            return false;
+        };
+        if !found && value.starts_with(SUMMARY) {
+            found = true;
+        } else if !value.trim_start().starts_with("<system-reminder>") || !super::client_context(value) {
+            return false;
+        }
+    }
+    found
+}
+
 struct Previous {
     session: Arc<str>,
     workspace: String,
@@ -65,7 +85,7 @@ impl History {
             return None;
         }
         let first = messages.iter().find(|m| m.role == ChatRole::User {})?;
-        if !matches!(first.content.as_slice(), [ChatContentBlock::Text {value}] if value.starts_with(SUMMARY)) {
+        if !summary_turn(first) {
             return None;
         }
         // Input::parse already requires unique call IDs and matching tool results.

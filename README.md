@@ -312,7 +312,8 @@ For a standalone `resume`, `continue`, `keep going`, `go ahead`, `proceed`, `do 
 Mirai stops at a `/clear` command.
 After Claude Code compacts a conversation, Mirai can recover the user instruction from the preceding turn.
 The session, workspace, and last issued tool call must match. Mirai keeps up to 32 such records in memory.
-Generated summaries and tool results cannot authorize a new action. A new restriction or cancellation takes priority.
+Separate system reminders can accompany the summary. Generated summaries, subagent reports and tool results cannot authorize a new action.
+A new restriction or cancellation takes priority.
 The reviewer sees up to four recent outcomes and two refusals, including file paths, short commands and limited directory listings.
 It groups consecutive identical workspace snapshots and keeps the tool IDs and rules.
 A permission check keeps the active slot of its chat.
@@ -321,6 +322,9 @@ Reviews can run together. Work already on the GPU completes first. New chat requ
 A busy reviewer waits for its turn within the 15-second review deadline. A timeout cannot grant permission.
 Mirai returns `safeguard_results` by tool ID in the response or the final `message_delta.delta`.
 The chat reviewer can approve ordinary task-related writes and edits under `/tmp`, including subdirectories outside the project.
+The chat reviewer treats `ls | head` as a directory listing. Here, `head` limits the list of names.
+It can approve Python calculations and read-only Python scripts that inspect ordinary files in trusted directories.
+If the user requires the Read tool for file contents, Python can still do calculations without reading files.
 Read-only instructions, client rules, and additional checks still apply. A temporary path alone cannot authorize a shell command.
 Mirai uses a JSON schema to constrain the chat reviewer to a `YES` or `NO` verdict and a short reason.
 A `NO` returns `flagged` with the reason. Invalid or incomplete replies cannot grant approval.
