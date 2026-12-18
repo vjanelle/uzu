@@ -289,7 +289,7 @@ fn find_intent(
     'turns: for (index, message) in messages.iter().enumerate().rev().filter(|(_, m)| m.role == ChatRole::User {}) {
         let mut parts = Vec::new();
         let mut skill = false;
-        let mut agent_report = false;
+        let mut report = false;
         let mut cleared = false;
         let mut interrupted = false;
         for block in &message.content {
@@ -314,6 +314,18 @@ fn find_intent(
                 "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
             ) {
                 interrupted = true;
+            } else if let Some((_, event)) = value
+                .trim_start()
+                .strip_prefix("<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n")
+                .and_then(|text| text.split_once("<task-notification>"))
+            {
+                // Background tasks can finish after an assistant message. Their
+                // reports neither grant permission nor replace the user's task.
+                let (_, tail) = event.split_once("</task-notification>")?;
+                if !client_context(value) || tail.trim() != "</system-reminder>" {
+                    return None;
+                }
+                report = true;
             } else if value.starts_with("Another Claude session sent a message:\n<agent-message ") {
                 // Claude Code sends subagent reports in user turns, sometimes
                 // in the same turn as the user's request to resume.
@@ -324,7 +336,7 @@ fn find_intent(
                 {
                     return None;
                 }
-                agent_report = true;
+                report = true;
             } else if value.starts_with("Base directory for this skill: ") {
                 // A skill supplies instructions to the chat model, never user authorization.
                 if skill || !parts.is_empty() || !messages[..index].last().is_some_and(skill_launch) {
@@ -346,7 +358,7 @@ fn find_intent(
                 && message.content.iter().all(|b| {
                     matches!(b, ChatContentBlock::Text { value } if value.trim_start().starts_with("<system-reminder>"))
                 });
-            if skill || reminders || agent_report {
+            if skill || reminders || report {
                 continue;
             }
         }

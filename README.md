@@ -307,6 +307,7 @@ By default, the server accepts requests without credentials. Keep it on loopback
 In auto mode, Claude Code can request a `dangerous_tool_use` check in `safeguards`.
 The local permission model checks each proposed call against the latest user instruction and the client's classifier context.
 Mirai excludes separate Claude Code reminders and local command output from the user instruction.
+When Claude Code reports that a background task finished, Mirai keeps the last user instruction for the permission check.
 After a successful Skill launch, Mirai excludes the skill text from the permission check. The chat model still receives it.
 For a standalone `resume`, `continue`, `keep going`, `go ahead`, `proceed`, `do that`, `retry`, or `retry again`, Mirai uses the preceding instruction.
 Mirai stops at a `/clear` command.

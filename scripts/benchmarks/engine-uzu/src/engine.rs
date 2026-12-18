@@ -154,6 +154,7 @@ impl UzuEngine {
         let energy_start = gpu_energy()?;
         let started = Instant::now();
         let config = StreamConfig {
+            priority: false,
             reply: config,
             grammar_trigger: None,
         };
