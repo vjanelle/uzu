@@ -372,6 +372,45 @@ fn test_moe_shapes(
     }
 }
 
+#[cfg(backend = "metal")]
+#[rstest]
+#[test_attr(uzu_test)]
+#[case::mega(23)]
+#[case::staged(512)]
+fn test_moe_metal_repeatability(#[case] batch_dim: u32) {
+    use crate::backends::metal::Metal;
+
+    // Qwen4 uses a shared expert and eight routed slots. Scheduling must not
+    // change the result of either the router or the expert reduction.
+    let case = MoeCase {
+        model_dim: 2048,
+        hidden_dim: 512,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiM,
+        batch_dim,
+        seed: 42,
+    };
+    let context = create_context::<Metal>();
+    let data = generate_data(&case);
+    let run = || run_moe_backend::<Metal>(&context, &case, &data).unwrap().0;
+    let first = run();
+    assert!(first.iter().all(|x| x.is_finite()));
+    for _ in 0..2 {
+        let next = run();
+        assert_eq!(first.len(), next.len());
+        for (i, (a, b)) in first.iter().zip(&next).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "batch {batch_dim}, output {i}: {a} vs {b}");
+        }
+    }
+}
+
 #[uzu_test]
 fn test_moe_nvfp4() {
     let contexts = TestContextes::new();

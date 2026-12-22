@@ -55,8 +55,8 @@ enum class MoeMatmul : uint32_t {
 };
 
 typedef struct {
-  device atomic_float* _Nullable logits;
-  device atomic_float* _Nonnull down_accum;
+  device atomic_float* _Nonnull logits;
+  coherent(device) device float* _Nonnull down_accum;
   coherent(device) device uint32_t* _Nullable routed_work;
   coherent(device) device uint32_t* _Nullable grouped_pairs;
   coherent(device) device uint32_t* _Nonnull expert_ids;

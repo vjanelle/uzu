@@ -100,8 +100,8 @@ impl MoeMatmul {
 #[gpu_type]
 pub struct MoeScratch<'a, S: GpuBuffer<Metal>, ExpertIds: BufferMut<Metal>> {
     #[buffer(atomic, type = f32)]
-    pub logits: Option<&'a mut S>,
-    #[buffer(atomic, type = f32)]
+    pub logits: &'a mut S,
+    #[buffer(coherent, type = f32)]
     pub down_accum: &'a mut S,
     #[buffer(coherent, type = u32)]
     pub routed_work: Option<&'a mut S>,

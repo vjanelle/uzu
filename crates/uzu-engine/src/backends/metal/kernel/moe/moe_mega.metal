@@ -45,7 +45,7 @@ struct MoeCtx {
   coherent(device) device uint* expert_ids;
   coherent(device) device float* expert_scores;
   coherent(device) device bfloat* hidden_output;
-  device atomic_float* down_accum;
+  coherent(device) device float* down_accum;
   device bfloat* output;
   threadgroup float* tgm;
   MoeShape sh;
@@ -102,11 +102,10 @@ struct BatchSync {
   alignas(64) atomic_uint output_ready;
   alignas(64) atomic_uint gate_up_queue;
   alignas(64) atomic_uint down_queue;
-  alignas(64) atomic_uint accum_cleared;
   alignas(64) atomic_uint input_rotated;
   alignas(64) atomic_uint hidden_rotated;
 };
-static_assert(sizeof(BatchSync) == 8 * 64);
+static_assert(sizeof(BatchSync) == 7 * 64);
 
 // MoeMega only runs for batch <= 32, so each shared or routed expert fits in a single <= 32-token chunk.
 METAL_FUNC WorkChunk decode_shared_work(uint idx, uint blocks_per_chunk, uint batch) {
@@ -167,14 +166,6 @@ METAL_FUNC void for_each_expert_block(
         f(decode_work_chunk(b, blocks, ctx));
       }
   );
-}
-
-METAL_FUNC void write_router_logit(MoeCtx ctx, uint expert, uint token, float value, bool accumulate) {
-  uint index = token * ctx.sh.num_routed + expert;
-  if (accumulate)
-    atomic_fetch_add_explicit(ctx.logits + index, value, memory_order_relaxed);
-  else
-    atomic_store_explicit(ctx.logits + index, value, memory_order_relaxed);
 }
 
 METAL_FUNC float shared_gate_logit(MoeCtx ctx, uint token, uint lane) {
@@ -272,7 +263,8 @@ METAL_FUNC void route_matrix_batch(
         uint t = p * SIDE + cell.x + (i / span) * 8, expert = row + cell.y * span + i % span;
         if (t < live && expert < end_row) {
           float bias = sh.has_bias && part == 0 ? float(ctx.w->router_bias[expert]) : 0.0f;
-          write_router_logit(ctx, expert, token + t, sums[p][i] + bias, rs.k_splits > 1);
+          uint index = (part * sh.batch + token + t) * sh.num_routed + expert;
+          atomic_store_explicit(ctx.logits + index, sums[p][i] + bias, memory_order_relaxed);
         }
       }
     }
@@ -302,6 +294,18 @@ METAL_FUNC void route_matrix_batch(
     }
     threadgroup_barrier(mem_flags::mem_device);
     if (token < sh.batch) {
+      // Each lane owns its experts. Reduce K partitions in index order before top-k selection.
+      if (rs.k_splits > 1) {
+        auto logits = ctx.logits + token * sh.num_routed;
+        uint stride = sh.batch * sh.num_routed;
+        for (uint e = lane; e < sh.num_routed; e += 32) {
+          float sum = atomic_load_explicit(logits + e, memory_order_relaxed);
+          for (uint part = 1; part < rs.k_splits; ++part)
+            sum += atomic_load_explicit(logits + part * stride + e, memory_order_relaxed);
+          atomic_store_explicit(logits + e, sum, memory_order_relaxed);
+        }
+        simdgroup_barrier(mem_flags::mem_device);
+      }
       route_token(ctx, token, lane);
       simdgroup_barrier(mem_flags::mem_device);
       if (lane == 0)
@@ -1005,7 +1009,7 @@ METAL_FUNC void route_small_batch(
     for (uint t = 0; t < sh.batch; ++t) {
       float value = simd_sum(sum[t]);
       if (lane == 0)
-        write_router_logit(ctx, expert, t, value, false);
+        atomic_store_explicit(ctx.logits + t * rows + expert, value, memory_order_relaxed);
     }
   }
   if (sh.has_shared_gate && worker == (routed_groups % workers) && sg < sh.batch) {
@@ -1027,8 +1031,16 @@ METAL_FUNC void route_small_batch(
   }
 }
 
-METAL_FUNC void finish_down_output_block(MoeCtx ctx, float v, size_t idx, uint col, uint lane) {
-  ctx.output[idx] = down_output(v, ctx.sh.expert_format, ctx.w->down_output_signs, col, lane);
+// Slots follow the router ranking. Summing them in slot order is independent of worker arrival.
+METAL_FUNC void finish_down_output_block(MoeCtx ctx, uint token, uint col, uint lane) {
+  const uint active = ctx.sh.num_active();
+  auto rows = ctx.down_accum + size_t(token) * active * ctx.sh.model_dim + col;
+  float sum = 0.0f;
+  UZU_UNROLL(16)
+  for (uint s = 0; s < active; ++s)
+    sum += rows[s * ctx.sh.model_dim];
+  ctx.output[size_t(token) * ctx.sh.model_dim + col] =
+      down_output(sum, ctx.sh.expert_format, ctx.w->down_output_signs, col, lane);
 }
 
 template <MoeMatmul MATMUL, bool TRELLIS>
@@ -1046,11 +1058,10 @@ struct DownBlock {
     UZU_UNROLL(full)
     for (uint t = 0; t < M; ++t)
       scores[t] = ctx.expert_scores[size_t(pairs[t].x) * ctx.sh.num_active() + pairs[t].y];
-    auto emit = [&](uint t, uint row, float v) {
-      auto out = ctx.down_accum + size_t(pairs[t].x) * ctx.sh.model_dim + row;
-      atomic_fetch_add_explicit(out, v * scores[t], memory_order_relaxed);
-    };
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+    auto emit = [&](uint t, uint row, float v) {
+      ctx.down_accum[size_t(hidden_row(pairs[t])) * ctx.sh.model_dim + row] = v * scores[t];
+    };
     if constexpr (TRELLIS) {
       project_trellis_simd<
           M>(ctx.trellis_expert(expert, true), ctx.hidden_pkts(), pairs, row_start, lane, hidden_row, emit);
@@ -1073,10 +1084,10 @@ struct DownBlock {
     auto store = [&](uint i, uint col, float4 vals) {
       uint2 pair = w.token_slot(ctx.grouped_pairs, i);
       vals *= ctx.expert_scores[hidden_row(pair)];
-      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
       UZU_UNROLL(full)
       for (uint j = 0; j < 4; ++j)
-        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+        dst[j] = vals[j];
     };
     if constexpr (TRELLIS) {
       project_nax<PANELS>(
@@ -1102,10 +1113,10 @@ struct DownBlock {
     auto store = [&](uint i, uint col, float4 vals) {
       uint2 pair = w.token_slot(ctx.grouped_pairs, i);
       vals *= ctx.expert_scores[hidden_row(pair)];
-      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
       UZU_UNROLL(full)
       for (uint j = 0; j < 4; ++j)
-        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+        dst[j] = vals[j];
     };
     if constexpr (TRELLIS) {
       project_nax_narrow(
@@ -1132,9 +1143,9 @@ struct DownBlock {
       auto store = [&](uint t_rel, uint col, float2 vals) {
         uint2 pair = w.token_slot(ctx.grouped_pairs, tok0 + t_rel);
         vals *= ctx.expert_scores[hidden_row(pair)];
-        auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
-        atomic_fetch_add_explicit(dst, vals[0], memory_order_relaxed);
-        atomic_fetch_add_explicit(dst + 1, vals[1], memory_order_relaxed);
+        auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
+        dst[0] = vals[0];
+        dst[1] = vals[1];
       };
       if constexpr (TRELLIS) {
         project_trellis_simd8(
@@ -1244,36 +1255,10 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
     project_dot_rows<1, 4>(mat, ctx.hidden_pkts(), x_base, base, 32, lane, emit);
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
-  // Every slot stores a row of its own and the last to arrive adds them in slot order: nothing has to start
-  // zeroed and the sum does not depend on the order of arrival.
-  atomic_store_explicit(ctx.down_accum + slot * ctx.sh.model_dim + base + lane, out[lane], memory_order_relaxed);
+  ctx.down_accum[slot * ctx.sh.model_dim + base + lane] = out[lane];
   simdgroup_barrier(mem_flags::mem_device);
-  if (last_producer(ctx.arrivals + (3 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
-    float sum = 0;
-    UZU_UNROLL(16)
-    for (uint s = 0; s < ctx.sh.num_active(); ++s)
-      sum += atomic_load_explicit(ctx.down_accum + s * ctx.sh.model_dim + base + lane, memory_order_relaxed);
-    finish_down_output_block(ctx, sum, base + lane, base + lane, lane);
-  }
-}
-
-// The batched down projection adds into one accumulator row per token. Every threadgroup clears its share when the
-// kernel starts, long before the first addition, which waits for all of them.
-METAL_FUNC void clear_down_accum(
-    MoeCtx ctx,
-    device BatchSync& sync,
-    uint workers,
-    uint simdgroups,
-    uint worker,
-    uint sg,
-    uint lane
-) {
-  uint blocks = ctx.sh.batch * (ctx.sh.model_dim / 32u);
-  for (uint block = worker * simdgroups + sg; block < blocks; block += workers * simdgroups)
-    atomic_store_explicit(ctx.down_accum + size_t(block) * 32 + lane, 0.0f, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_device);
-  if (sg == 0 && lane == 0)
-    grid_publish(&sync.accum_cleared);
+  if (last_producer(ctx.arrivals + (3 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane))
+    finish_down_output_block(ctx, 0, base + lane, lane);
 }
 
 template <MoeMatmul MATMUL, bool TRELLIS>
@@ -1287,7 +1272,6 @@ METAL_FUNC void run_down_projection(
     uint lane
 ) {
   const MoeShape sh = ctx.sh;
-  grid_wait(&sync.accum_cleared, workers, sg, lane);
   // DownBlock does not use threadgroup memory, so SIMDgroups steal 16-row tiles independently without TG barriers.
   uint n_tiles = div_ceil(sh.model_dim, 16u);
   uint chunks = sh.num_shared + ctx.routed_chunks();
@@ -1323,8 +1307,7 @@ METAL_FUNC void run_down_projection(
   for (uint blk = worker * simdgroups + sg; blk < total_out_blocks; blk += workers * simdgroups) {
     uint token = blk / model_blocks;
     uint col = (blk % model_blocks) * 32u + lane;
-    size_t idx = size_t(token) * sh.model_dim + col;
-    finish_down_output_block(ctx, atomic_load_explicit(ctx.down_accum + idx, memory_order_relaxed), idx, col, lane);
+    finish_down_output_block(ctx, token, col, lane);
   }
 }
 
@@ -1468,15 +1451,13 @@ KERNEL(MoeMega)(
     uint simdgroup THREADS(MOE_SIMDGROUPS)
 ) {
   constexpr uint MATRIX_SIDE = matrix_side(MATMUL);
-  // `counters` arrives zeroed: one selection count per routed expert and the count of selected experts, the logits
-  // of a split router, then the arrival counters on cache lines of their own.
+  // The arrival counters start on the next cache line after the expert counts.
   const size_t count_words = (num_routed_total_experts + 1 + 15) / 16 * 16;
-  const size_t split_logit_words = router_parts > 1 ? (batch_dim * num_routed_total_experts + 15) / 16 * 16 : 0;
-  device atomic_uint* arrivals = counters + count_words + split_logit_words;
+  device atomic_uint* arrivals = counters + count_words;
   MoeCtx ctx{
       reinterpret_cast<const device uint4*>(input),
       &weights,
-      router_parts > 1 ? reinterpret_cast<device atomic_float*>(counters + count_words) : scratch.logits,
+      scratch.logits,
       arrivals,
       counters,
       scratch.routed_work,
@@ -1529,7 +1510,6 @@ KERNEL(MoeMega)(
                                 : div_ceil(row_tiles, 4u) * token_tiles;
   RouterSchedule rs{workers, row_tiles, token_tiles, tiles, router_parts};
   auto& sync = *reinterpret_cast<device BatchSync*>(arrivals + (router_side == 1 ? batch_dim : token_tiles) * 16);
-  clear_down_accum(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
   uint rotators = 0u;
   if constexpr (TRELLIS)
     rotators = rotate_trellis_input(ctx, &sync.input_rotated, workers, worker, simdgroup, lane);

@@ -209,11 +209,6 @@ impl MoeStaged {
         let active = shape.num_active_experts();
         let hidden_rows = batch * active;
         let grouped = self.direct.is_none() || (batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts));
-        let rows_per_token = if grouped {
-            1
-        } else {
-            active
-        };
 
         let mut logits = cb.allocate_scratch_for_shape(&[batch, routed], DataType::F32)?;
         self.logits.encode(input, weights.router_weights, weights.router_bias, &mut logits, batch, cb);
@@ -255,14 +250,12 @@ impl MoeStaged {
             );
         }
 
-        let mut accum = cb.allocate_scratch_for_shape(&[batch, rows_per_token, shape.model_dim], DataType::F32)?;
-
         let quantized = if let Some(quantize) = &self.quantize_in {
             let mut q_in = cb.allocate_scratch_for_shape(&[batch, shape.model_dim], DataType::I8)?;
             let mut q_sc = cb.allocate_scratch_for_shape(&[batch, (shape.model_dim / 64) * 2], DataType::F32)?;
             // (hidden_dim / 64) float2 (scale, -a_sum) pairs per active expert row.
             let h_sc = cb.allocate_scratch_for_shape(&[batch, active, shape.hidden_dim / 32], DataType::F32)?;
-            quantize.encode(input, &mut q_in, &mut q_sc, &mut accum, batch, cb);
+            quantize.encode(input, &mut q_in, &mut q_sc, batch, cb);
             Some((q_in, q_sc, h_sc))
         } else {
             None
@@ -295,15 +288,14 @@ impl MoeStaged {
             (input, None)
         };
 
+        // Each active slot writes one row. MoeOutput reduces the rows in slot order.
+        let mut accum = cb.allocate_scratch_for_shape(&[hidden_rows, shape.model_dim], DataType::F32)?;
         if grouped {
             let pairs = batch as usize * shape.num_routed_active_experts as usize;
             let nonempty = (routed as usize).min(pairs);
             let max_chunks = nonempty + (pairs - nonempty) / self.chunk_size as usize;
             let mut chunks = cb.allocate_scratch(max_chunks.max(1) * 3 * size_of::<u32>())?;
             self.group.encode(&mut chunks, &mut sync, batch, cb);
-            if self.quantize_in.is_none() {
-                cb.encode_fill(&mut accum, 0);
-            }
             self.grouped.encode(
                 expert_input,
                 quantized_scales.as_ref(),
@@ -340,7 +332,7 @@ impl MoeStaged {
                 cb,
             )?;
         }
-        self.finish.encode(&accum, weights, output, batch, rows_per_token, cb);
+        self.finish.encode(&accum, weights, output, batch, active, cb);
         Ok(())
     }
 }

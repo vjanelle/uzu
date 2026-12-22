@@ -73,12 +73,11 @@ KERNEL(MoeTrellisRotateInPlace)(
   trellis_rotate_row_4sg(ptr, signs, ptr, sums + size_t(row) * 4u, tgm, dim, sg, lane);
 }
 
-// Quantize BF16 input to uint4-interleaved symmetric INT8 (G_A=64) and zero down_accum in one pass.
+// Quantize BF16 input to uint4-interleaved symmetric INT8 (G_A=64).
 KERNEL(MoeQuantizeInput)(
     const device bfloat* input,
     device int8_t* quantized_input,
     device float2* quantized_input_scales,
-    device float* accum,
     const uint model_dim SPECIALIZE,
     const constant uint& batch_dim,
     uint lane THREADS(METAL_SIMD_SIZE),
@@ -93,8 +92,6 @@ KERNEL(MoeQuantizeInput)(
   const uint g = idx % groups_per_row;
   const uint c = lane * 2u;
   const size_t base = size_t(token) * model_dim + g * 64u;
-
-  *reinterpret_cast<device float2*>(accum + base + c) = float2(0.0f);
 
   const bfloat2 pair = *reinterpret_cast<const device bfloat2*>(input + base + c);
   float v0 = float(pair.x), v1 = float(pair.y);
@@ -282,6 +279,8 @@ METAL_FUNC WorkChunk decode_staged_chunk(
   return WorkChunk{chunk.expert, rel % blocks, chunk.pair_start, chunk.count, true};
 }
 
+// Routed tokens can reach a partial chunk in any order. Use the same matrix
+// arithmetic for every routed chunk, including a tail of one token.
 template <typename InputRow, typename Store>
 METAL_FUNC void project_panel(
     WorkChunk w,
@@ -293,7 +292,7 @@ METAL_FUNC void project_panel(
     InputRow input_row,
     Store store
 ) {
-  if (w.chunk_m == 1) {
+  if (!w.grouped && w.chunk_m == 1) {
     uint2 pair = w.token_slot(routes, 0);
     auto x = input + size_t(input_row(pair)) * mat.row_u32_stride;
     if (mat.expert_format == MoeExpertFormat::MiraiM) {
@@ -349,7 +348,7 @@ METAL_FUNC void project_trellis_panel(
     InputRow input_row,
     Store store
 ) {
-  if (w.chunk_m == 1) {
+  if (!w.grouped && w.chunk_m == 1) {
     uint2 pairs[1] = {w.token_slot(routes, 0)};
     project_trellis_simd<1>(mat, input, pairs, row, lane, input_row, [&](uint, uint r, float v) {
       store(0u, r - row, v);
@@ -708,7 +707,7 @@ KERNEL(MoeDown)(
     const device float* expert_scores,
     const device float2* hidden_scales OPTIONAL(int8_mxu),
     const device float* column_sums OPTIONAL(format == MoeExpertFormat::MiraiS),
-    device atomic_float* accum,
+    device float* accum,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
     const uint num_shared SPECIALIZE,
@@ -757,16 +756,11 @@ KERNEL(MoeDown)(
             ExpertSlice mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
             constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
             auto store = [&](uint i, uint col, float4 v0, float4 v1) {
-              uint2 p = w.token_slot(routes, i);
-              float sc = expert_scores[hidden_row(p)];
-              auto dst = accum + size_t(p.x) * model_dim + row + col;
-              v0 *= sc;
-              v1 *= sc;
-              UZU_UNROLL(full)
-              for (uint j = 0; j < 4; ++j) {
-                atomic_fetch_add_explicit(dst + j, v0[j], memory_order_relaxed);
-                atomic_fetch_add_explicit(dst + 16 + j, v1[j], memory_order_relaxed);
-              }
+              uint slot = hidden_row(w.token_slot(routes, i));
+              float sc = expert_scores[slot];
+              auto dst = accum + size_t(slot) * model_dim + row + col;
+              *reinterpret_cast<device float4*>(dst) = v0 * sc;
+              *reinterpret_cast<device float4*>(dst + 16) = v1 * sc;
             };
             if (w.chunk_m > 16u) {
               project_nax_int8_32x32_l1<2, FUSED_FP>(
@@ -799,12 +793,9 @@ KERNEL(MoeDown)(
           }
 
           auto store = [&](uint i, uint col, float4 vals) {
-            uint2 p = w.token_slot(routes, i);
-            vals *= expert_scores[hidden_row(p)];
-            auto dst = accum + size_t(p.x) * model_dim + row + col;
-            UZU_UNROLL(full)
-            for (uint j = 0; j < 4; ++j)
-              atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+            uint slot = hidden_row(w.token_slot(routes, i));
+            auto dst = accum + size_t(slot) * model_dim + row + col;
+            *reinterpret_cast<device float4*>(dst) = vals * expert_scores[slot];
           };
           if (format == MoeExpertFormat::MiraiS) {
             auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
@@ -824,21 +815,8 @@ KERNEL(MoeDown)(
 
         if constexpr (!MXU) {
           auto store = [&](uint t, uint col, float v) {
-            uint2 p = w.token_slot(routes, t);
-            float contribution = v * expert_scores[hidden_row(p)];
-            if (!grouped) {
-              atomic_store_explicit(
-                  accum + size_t(hidden_row(p)) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            } else {
-              atomic_fetch_add_explicit(
-                  accum + size_t(p.x) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            }
+            uint slot = hidden_row(w.token_slot(routes, t));
+            accum[size_t(slot) * model_dim + row + col] = v * expert_scores[slot];
           };
           if (format == MoeExpertFormat::MiraiS) {
             auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);

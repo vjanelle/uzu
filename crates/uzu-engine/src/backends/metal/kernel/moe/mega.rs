@@ -35,7 +35,7 @@ fn arrival_words(
     num_active_experts: usize,
     trellis: bool,
 ) -> usize {
-    // BatchSync occupies eight 64-byte slots after the router counters.
+    // BatchSync occupies seven 64-byte slots after the router counters.
     let chunk_counters = if (2..=8).contains(&batch_dim) {
         batch_dim * num_active_experts
     } else {
@@ -46,7 +46,7 @@ fn arrival_words(
     } else {
         batch_dim.div_ceil(16)
     };
-    let batched = (router_lines + 8) * 16 + chunk_counters;
+    let batched = (router_lines + 7) * 16 + chunk_counters;
     let single = (3 + num_active_experts) * 16 + model_dim / 32 + usize::from(trellis);
     batched.max(single)
 }
@@ -208,32 +208,20 @@ impl MoeMega {
         let mxu = matches!(matmul, MoeMatmul::Mxu16x16x16 | MoeMatmul::Mxu8x16x16);
         let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || trellis || pairs > routed / 8));
 
-        // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert
-        // counts, the logits that the parts of a split router add up, and the arrival counters.
-        let logit_words = batch_dim as usize * routed;
+        // Only the expert counts and arrival counters need initial values.
         let count_words = (routed + 1).next_multiple_of(16);
-        let split_logit_words = if router_parts > 1 {
-            logit_words.next_multiple_of(16)
-        } else {
-            0
-        };
         let arrival_words =
             arrival_words(batch_dim as usize, shape.model_dim as usize, num_active_experts as usize, trellis);
-        let mut counters =
-            command_buffer.allocate_constant((count_words + split_logit_words + arrival_words) * size_of::<u32>())?;
+        let mut counters = command_buffer.allocate_constant((count_words + arrival_words) * size_of::<u32>())?;
         counters.as_slice_mut::<u32>().fill(0);
 
         let mut routed_work =
             group_routes.then(|| command_buffer.allocate_scratch(routed.min(pairs) * size_of::<u32>())).transpose()?;
-        let mut logits =
-            (router_parts == 1).then(|| command_buffer.allocate_scratch(logit_words * size_of::<f32>())).transpose()?;
-        // A single token keeps one row per active expert, a batch one accumulator row per token.
-        let down_rows = if batch_dim == 1 {
-            num_active_experts
-        } else {
-            batch_dim
-        };
-        let mut down_accum = command_buffer.allocate_scratch_for_shape(&[down_rows, shape.model_dim], DataType::F32)?;
+        // Each router partition and each active expert writes a private row.
+        let mut logits = command_buffer
+            .allocate_scratch_for_shape(&[router_parts, batch_dim, shape.num_routed_total_experts], DataType::F32)?;
+        let mut down_accum = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, num_active_experts, shape.model_dim], DataType::F32)?;
         let mut grouped_pairs = group_routes
             .then(|| {
                 command_buffer.allocate_scratch_for_shape(&[shape.num_routed_total_experts, batch_dim], DataType::U32)
@@ -282,7 +270,7 @@ impl MoeMega {
             )?),
         };
         let scratch = MoeScratch {
-            logits: logits.as_mut(),
+            logits: &mut logits,
             down_accum: &mut down_accum,
             routed_work: routed_work.as_mut(),
             grouped_pairs: grouped_pairs.as_mut(),
