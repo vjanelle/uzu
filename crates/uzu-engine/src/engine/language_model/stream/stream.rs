@@ -14,7 +14,7 @@ use shoji::{
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
-        CpuBuffer, DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
+        CpuBuffer, DeviceCapabilities, GlobalBufferCpuGpu, GpuBuffer,
         capture_matcher::{CAPTURE_MATCHER, CaptureMatcherSpan},
         gpu_types::trie::TrieNode as TrieNodeGpu,
         kernel::ContextRingUpdateKernel,
@@ -104,7 +104,7 @@ enum GenerationJob<B: Backend> {
         trie_seeds: Option<B::GlobalGpuBuffer>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
-        pendings: Box<[Pending<B>]>,
+        pendings: Box<[B::Pending]>,
         batch_completion: Option<Completion>,
     },
     Resolved(ResolvedJob<B>),
@@ -371,7 +371,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn start_recording(
         &self,
         name: &str,
-    ) -> Result<Encoder<B>, LanguageModelStreamError<B>> {
+    ) -> Result<B::Encoder, LanguageModelStreamError<B>> {
         let command_buffer = self
             .model
             .engine
@@ -1089,7 +1089,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         resolved: &mut ResolvedJob<B>,
         accept_len: usize,
         target: bool,
-    ) -> Result<Option<Pending<B>>, LanguageModelStreamError<B>> {
+    ) -> Result<Option<B::Pending>, LanguageModelStreamError<B>> {
         let batch_dim = &resolved.batch_dim;
 
         if batch_dim.full_accept() {
@@ -1153,8 +1153,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         tokens: &[u64],
         sample: bool,
         prefill_end: u32,
-        command_buffer: &mut Encoder<B>,
-        pendings: &mut Vec<Pending<B>>,
+        command_buffer: &mut B::Encoder,
+        pendings: &mut Vec<B::Pending>,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
         let tokens_u32 = tokens.iter().map(|&id| id as u32).collect::<Box<[_]>>();
@@ -1217,7 +1217,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         image: &VisionImage,
         pad_token_id: u64,
         prefill_end: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
@@ -1272,7 +1272,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
         prefill_end: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
         model_state

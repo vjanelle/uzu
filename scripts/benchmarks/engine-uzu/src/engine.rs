@@ -155,6 +155,7 @@ impl UzuEngine {
         let started = Instant::now();
         let config = StreamConfig {
             priority: false,
+            prefill_boundaries: [0, 0],
             reply: config,
             grammar_trigger: None,
         };

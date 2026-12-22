@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, Encoder, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
+    backends::common::{Backend, BufferRef, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
     config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -187,7 +187,7 @@ impl<B: Backend> Decoder<B> {
         token_ids: impl BufferRef<B>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
         let embedded = if let Some(embedding_norm) = &self.embedding_norm {
@@ -218,7 +218,7 @@ impl<B: Backend> Decoder<B> {
         pass: DecoderPass<B>,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let DecoderPass {
             transformer,
@@ -243,7 +243,7 @@ impl<B: Backend> Decoder<B> {
         pass: DecoderPass<B>,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
         let DecoderPass {
             transformer,
@@ -283,7 +283,7 @@ impl<B: Backend> Decoder<B> {
         mut pass: DecoderPass<B>,
         topology: &BatchTopology<B>,
         state: &mut TransformerState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         pass.transformer = self.transformer.encode_batch_prefix(pass.transformer, topology, state, command_buffer)?;
         Ok(pass)
@@ -292,7 +292,7 @@ impl<B: Backend> Decoder<B> {
     pub(crate) fn finish_batch(
         &self,
         lanes: Vec<(DecoderPass<B>, &BatchTopology<B>, &mut TransformerState<B>)>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Vec<DecoderEncodeOutput<B>>, DecoderError<B>> {
         let sizes: Vec<_> = lanes.iter().map(|(_, topology, _)| topology.size()).collect();
         let rows = sizes.iter().sum();

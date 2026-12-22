@@ -218,6 +218,7 @@ fn snapshot_excludes_padding_and_rejected_rows() {
                     Some(&mut v_scales),
                     &copies,
                     tail,
+                    4, // The source and destination rows do not overlap.
                     &mut commands,
                 );
                 submit_command_buffer(commands);

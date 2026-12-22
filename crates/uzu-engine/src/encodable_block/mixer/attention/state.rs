@@ -2,7 +2,7 @@ use std::any::Any;
 
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Context, DeviceCapabilities, Encoder, GpuBuffer, Kernels, SparseBuffer,
+        Backend, CommandBufferEncoding, Context, DeviceCapabilities, GpuBuffer, Kernels, SparseBuffer,
         gpu_types::{kv_cache_update::Copy, ring::RingParams},
         kernel::{AttentionKernel, KVCacheUpdateKernel, kv_layout::KVLayout},
     },
@@ -108,7 +108,7 @@ impl<B: Backend> KVCache<B> {
     pub fn allocate_scratch(
         layout: KVLayout,
         max_elements: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Self, B::Error> {
         Ok(Self {
             k_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
@@ -300,7 +300,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         if let Some(indexer) = &mut self.indexer {
             indexer.encode_accept(self.cache.prefix_len(), accepted_indices, command_buffer);
@@ -316,6 +316,12 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         );
 
         if !copies.is_empty() {
+            // New rows are written after the ring, no overlap in copy.
+            let copies_per_group = if self.cache.ring_capacity.is_some_and(|capacity| copies[0].source >= capacity) {
+                4 // tuned on M5 Max
+            } else {
+                copies.len() as u32
+            };
             self.kv_cache_update.encode(
                 self.kv.k_codes.as_mut(),
                 Some(self.kv.v_codes.as_mut()),
@@ -323,6 +329,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 Some(self.kv.v_scales.as_mut()),
                 &copies,
                 copies.len() as u32,
+                copies_per_group,
                 command_buffer,
             );
         }
