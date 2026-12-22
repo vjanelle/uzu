@@ -150,6 +150,9 @@ impl<B: Backend> LanguageModel<B> {
         let context = self.engine.context.as_ref();
         serde_json::to_vec(&(
             "UZUM-1",
+            // Older checkpoints contain unordered MoE sums and different prefill batches.
+            "ordered-moe-1",
+            shoji::traits::backend::chat_token::PREFILL_BLOCK,
             B::NAME,
             context.device_name()?,
             context.device_capabilities().bits(),

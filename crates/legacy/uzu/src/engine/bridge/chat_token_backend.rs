@@ -131,6 +131,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 
         let ChatTokenStreamConfig {
             priority,
+            prefill_boundaries,
             reply: config,
             grammar_trigger,
         } = config;
@@ -188,7 +189,14 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         let inner = stream::once(async move {
             let mut model_input = Vec::<LanguageModelInput>::new();
             if images.is_empty() {
-                model_input.push(LanguageModelInput::Tokens(&input.tokens));
+                let mut start = 0;
+                for end in prefill_boundaries {
+                    if start < end && end < input.tokens.len() {
+                        model_input.push(LanguageModelInput::Tokens(&input.tokens[start..end]));
+                        start = end;
+                    }
+                }
+                model_input.push(LanguageModelInput::Tokens(&input.tokens[start..]));
             } else {
                 let pad_token_id = self.image_pad_token_id.unwrap();
                 let mut chunks = input.tokens.split(|&token| token == pad_token_id);

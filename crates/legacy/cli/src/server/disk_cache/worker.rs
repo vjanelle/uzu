@@ -77,7 +77,7 @@ impl DiskCache {
     }
 
     /// Shared instructions use the same reader, writer and space limits as chat
-    /// snapshots, with a separate authenticated namespace.
+    /// snapshots, with a separate namespace.
     pub fn load_prompt(
         &self,
         namespace: &[u8; 32],
@@ -99,7 +99,7 @@ impl DiskCache {
                 .map(|entry| (i, entry))
         })?;
         let start = Instant::now();
-        let mut pin = self.0.store.claim(*id)?.open(&self.0.store)?;
+        let mut pin = self.0.store.claim(*id)?.open()?;
         let len = usize::try_from(header.state_len).ok()?;
         let charge = reserve(len)?;
         let mut tag = [0];
@@ -283,7 +283,7 @@ impl DiskCache {
         }
         // Include the accepted IDs, seeds and all live backend state. The same
         // visible conversation can have different sampled IDs or hidden state.
-        let mut hash = blake3::Hasher::new_keyed(store.lookup_key());
+        let mut hash = blake3::Hasher::new_keyed(&key.namespace);
         hash.update(b"uzu/accepted/v1").update(&metadata_len.to_le_bytes()).update(&metadata);
         session.write_snapshot(&mut TimedWriter(self, &mut hash))?;
         self.check_time()?;
@@ -440,7 +440,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Recheck both tiers and pin the record. The blocking worker authenticates
+    /// Recheck both tiers and pin the record. The blocking worker validates
     /// the file and restores a private session before returning it to the lease.
     async fn restore(
         &self,
@@ -473,7 +473,7 @@ impl Reader<'_> {
             if cancelled.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            let mut pin = claim.open(&store).ok_or(io::ErrorKind::InvalidData)?;
+            let mut pin = claim.open().ok_or(io::ErrorKind::InvalidData)?;
             let header = *pin.header();
             if HistoryKey::from(header) != key
                 || header.metadata_len > MAX_METADATA

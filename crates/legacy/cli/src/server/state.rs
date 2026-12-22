@@ -143,7 +143,7 @@ impl ChatSlot {
         Some((route.namespace, route.disk_candidate?))
     }
 
-    // The worker must authenticate and check the history before allocation.
+    // The worker must verify the record and check the history before allocation.
     // Publish only a session that accepted the rendered continuation.
     pub fn install_restored(
         &self,

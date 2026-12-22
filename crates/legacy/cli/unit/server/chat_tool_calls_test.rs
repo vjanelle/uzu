@@ -9,7 +9,7 @@ fn request(json: &str) -> ChatCompletionRequest {
 }
 
 fn messages(json: &str) -> Vec<ChatMessage> {
-    build_messages(&request(json), ThinkingSupport::Unsupported).expect("valid request")
+    build_messages(&request(json), ThinkingSupport::Unsupported).expect("valid request").0
 }
 
 #[test]
@@ -132,6 +132,88 @@ fn tool_choice_controls_exposed_tools() {
         build_messages(&request(&bogus_mode), ThinkingSupport::Unsupported).is_err(),
         "unrecognized tool_choice should be rejected"
     );
+}
+
+#[test]
+fn selected_tools_gate_streaming_and_blocking_calls() {
+    for (choice, name, allowed) in [
+        (serde_json::json!("auto"), "read", true),
+        (serde_json::json!("auto"), "unknown", false),
+        (serde_json::json!("none"), "read", false),
+        (serde_json::json!({"type":"function","function":{"name":"read"}}), "write", false),
+        (serde_json::json!({"type":"function","function":{"name":"read"}}), "read", true),
+    ] {
+        let req = request(
+            &serde_json::json!({
+                "messages":[{"role":"user","content":"hi"}],
+                "tools":[{"function":{"name":"read"}},{"function":{"name":"write"}}],
+                "tool_choice":choice
+            })
+            .to_string(),
+        );
+        let (_, names) = build_messages(&req, ThinkingSupport::Unsupported).unwrap();
+        let tools = ReplyTools {
+            names,
+            types: tool_parameter_types(req.tools.as_deref()),
+        };
+        let message = ChatMessage::assistant().with_tool_call(ToolCall {
+            identifier: Some("call_x".into()),
+            name: name.into(),
+            arguments: serde_json::json!({}).into(),
+        });
+        assert_eq!(tools.reply_tool_calls(&message).is_ok(), allowed);
+        assert_eq!(StreamedToolCalls::default().update(&message, &tools).is_ok(), allowed);
+
+        let candidate = |raw: &str| {
+            ChatMessage::assistant().with_block(ChatContentBlock::ToolCallCandidate {
+                identifier: None,
+                value: serde_json::json!(raw).into(),
+            })
+        };
+        for raw in [format!("<function={name}>"), format!(r#"{{"name":"{name}","arguments":{{"#)] {
+            let mut stream = StreamedToolCalls::default();
+            assert!(stream.update(&candidate(&raw[..4]), &tools).unwrap().is_empty());
+            let deltas = stream.update(&candidate(&raw), &tools);
+            if allowed {
+                assert_eq!(deltas.unwrap()[0].function.name, name);
+                assert!(stream.has_pending());
+                assert_eq!(stream.update(&message, &tools).unwrap()[0].function.arguments, "{}");
+                assert!(!stream.has_pending() && stream.has_completed());
+            } else {
+                assert!(deltas.is_err(), "disabled call reached stream output: {raw}");
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_final_calls_cannot_complete_a_tool_turn() {
+    let tools = ReplyTools {
+        names: HashSet::from(["read".into()]),
+        types: ToolParameterTypes::default(),
+    };
+    let call = |id: &str, name: &str, json: &str| ToolCall {
+        identifier: Some(id.into()),
+        name: name.into(),
+        arguments: Value {
+            json: json.into(),
+        },
+    };
+    let first = ChatMessage::assistant().with_tool_call(call("a", "read", "{}"));
+    for invalid in [
+        call("b", "write", "{}"),
+        call("a", "read", "{}"),
+        call("", "read", "{}"),
+        call("b", "read", "[]"),
+        call("b", "read", r#"{"__uzu_unparsed_arguments":"bad"}"#),
+    ] {
+        let mixed = first.clone().with_tool_call(invalid);
+        assert!(tools.reply_tool_calls(&mixed).is_err());
+        assert!(StreamedToolCalls::default().update(&mixed, &tools).is_err());
+    }
+    let mut stream = StreamedToolCalls::default();
+    stream.update(&first, &tools).unwrap();
+    assert!(stream.update(&ChatMessage::assistant(), &tools).is_err());
 }
 
 #[test]

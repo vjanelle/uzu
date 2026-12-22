@@ -56,12 +56,12 @@ fn read(
 }
 
 #[test]
-fn disk_cache_authenticated_stream() {
+fn disk_cache_plaintext_stream_checks_each_chunk() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let canary = b"synthetic-secret";
-    let chunk = (8 << 20) - 16;
+    let chunk = (8 << 20) - blake3::OUT_LEN;
     let mut original = vec![11; canary.len() + 2 * chunk];
     original[..canary.len()].copy_from_slice(canary);
     original[canary.len()..2 * canary.len()].copy_from_slice(canary);
@@ -82,49 +82,42 @@ fn disk_cache_authenticated_stream() {
     let (id, h) = store.headers()[0];
     assert!(h == expected);
     let file = path(&root, id);
-    let encrypted = fs::read(&file).unwrap();
-    let contains_canary = encrypted.windows(canary.len()).any(|w| w == canary)
-        || encrypted.windows(32).any(|w| w == h.visible || w == KEY);
-    assert_eq!(store.stats().bytes, encrypted.len() as u64);
+    let record = fs::read(&file).unwrap();
+    assert_eq!(&record[..8], b"UZUPFX02");
+    assert_eq!(record.windows(canary.len()).filter(|&w| w == canary).count(), 2);
+    assert_eq!(store.stats().bytes, record.len() as u64);
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
     assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o600);
-    let lookup = *store.lookup_key();
-    assert!(lookup != KEY);
     drop(store);
-    let wrong_key = DiskStore::open_for_test(&root, LIMIT, [88; 32]);
-    assert_eq!(wrong_key.as_ref().err().unwrap().kind(), io::ErrorKind::PermissionDenied);
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
-    assert!(store.lookup_key() == &lookup);
-    let decrypted = read(&store, id).unwrap();
-    assert_eq!(decrypted, original);
+    let store = DiskStore::open(&root, LIMIT).unwrap();
+    assert_eq!(read(&store, id).unwrap(), original);
 
-    // Give each mutation its own committed record. A failed payload tag
-    // invalidates that record for subsequent reads.
+    // A bad checksum invalidates the record. Restore it before each mutation.
     drop(store);
     let intact = || {
         let mut output = File::options().create(true).truncate(true).write(true).mode(0o600).open(&file).unwrap();
-        output.write_all(&encrypted).unwrap();
+        output.write_all(&record).unwrap();
         drop(output);
-        DiskStore::open_for_test(&root, LIMIT, KEY).unwrap()
+        DiskStore::open(&root, LIMIT).unwrap()
     };
     let store = intact();
-    let mut changed = encrypted.clone();
-    let offset = encrypted.len() - 2 * (chunk + 16);
-    changed[offset..].rotate_left(chunk + 16);
+    let mut changed = record.clone();
+    let offset = record.len() - 2 * (chunk + blake3::OUT_LEN);
+    changed[offset..].rotate_left(chunk + blake3::OUT_LEN);
     fs::write(&file, &changed).unwrap();
     let reordered = read(&store, id);
-    assert!(!contains_canary && wrong_key.is_err() && reordered.is_err());
+    assert!(reordered.is_err());
     assert!(store.headers().is_empty());
     drop(store);
-    for index in [0, 8, 50, offset - 1, encrypted.len() - 1] {
+    for index in [0, 8, 50, offset - 1, offset, record.len() - 1] {
         let store = intact();
-        changed.clone_from(&encrypted);
+        changed.clone_from(&record);
         changed[index] ^= 1;
         fs::write(&file, &changed).unwrap();
         assert!(read(&store, id).is_err());
     }
     let store = intact();
-    fs::write(&file, &encrypted[..encrypted.len() - 1]).unwrap();
+    fs::write(&file, &record[..record.len() - 1]).unwrap();
     assert!(read(&store, id).is_err());
     drop(store);
     let store = intact();
@@ -139,7 +132,7 @@ fn disk_cache_authenticated_stream() {
 fn disk_cache_transient_and_replaced_record() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let file = path(&root, id);
     let moved = file.with_extension("moved");
@@ -160,7 +153,7 @@ fn disk_cache_transient_and_replaced_record() {
     assert!(file.exists());
     drop(pin);
     drop(store);
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
 
@@ -168,7 +161,7 @@ fn disk_cache_transient_and_replaced_record() {
 fn disk_cache_preserves_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let file = path(&root, id);
     let committed_before = fs::read(&file).unwrap();
@@ -197,7 +190,7 @@ fn disk_cache_preserves_files() {
     File::options().create_new(true).write(true).mode(0o600).open(&abandoned).unwrap();
     let unrelated = root.join("other.tmp");
     fs::write(&unrelated, "other").unwrap();
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     assert!(unrelated.exists() && !abandoned.exists());
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
 }
@@ -206,7 +199,7 @@ fn disk_cache_preserves_files() {
 fn disk_cache_lru() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let first = put(&store, 1);
     let size = store.stats().bytes;
     let second = put(&store, 2);
@@ -218,7 +211,7 @@ fn disk_cache_lru() {
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1))
             .unwrap();
     }
-    let store = DiskStore::open_for_test(&root, size * 3, KEY).unwrap();
+    let store = DiskStore::open(&root, size * 3).unwrap();
     let pin = store.try_pin(first).unwrap();
     assert!(store.try_pin(first).is_none());
     let fourth = put(&store, 4);
@@ -237,7 +230,7 @@ fn disk_cache_lru() {
     drop(pin);
     assert_eq!(read(&store, first).unwrap(), [1, 1]);
     drop(store);
-    let store = DiskStore::open_for_test(&root, 2 * size, KEY).unwrap();
+    let store = DiskStore::open(&root, 2 * size).unwrap();
     assert!(store.try_pin(third).is_none());
     assert_eq!(read(&store, first).unwrap(), [1, 1]);
     assert_eq!(read(&store, fourth).unwrap(), [4, 4]);
@@ -247,12 +240,12 @@ fn disk_cache_lru() {
 fn disk_cache_truncated_before_startup_releases_space() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let file = path(&root, put(&store, 1));
     let size = store.stats().bytes;
     drop(store);
     File::options().write(true).open(&file).unwrap().set_len(size - 1).unwrap();
-    let store = DiskStore::open_for_test(&root, size, KEY).unwrap();
+    let store = DiskStore::open(&root, size).unwrap();
     assert!(!file.exists());
     assert_eq!(store.stats().bytes, 0);
     assert_eq!(store.stats().entries, 0);
@@ -264,7 +257,7 @@ fn disk_cache_truncated_before_startup_releases_space() {
 fn disk_cache_forgets_invalid_header_without_removing_file() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let file = path(&root, id);
     let mut bytes = fs::read(&file).unwrap();
@@ -282,7 +275,7 @@ fn disk_cache_forgets_invalid_header_without_removing_file() {
 fn disk_cache_space_floor() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let open = |bytes| DiskStore::open_with_free(&root, LIMIT, |_| Ok(KEY), Some(bytes));
+    let open = |bytes| DiskStore::open_with_free(&root, LIMIT, Some(bytes));
     assert_eq!(open(FLOOR - 1).err().unwrap().kind(), io::ErrorKind::StorageFull);
     let mut store = open(FLOOR + LIMIT).unwrap();
     let id = put(&store, 1);
@@ -300,7 +293,7 @@ fn disk_cache_private_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let alias = tmp.path().join("alias");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let file = path(&root, id);
     let outside = tmp.path().join("outside");
@@ -309,8 +302,8 @@ fn disk_cache_private_directory() {
     assert!(store.try_pin(id).is_none());
     drop(store);
     symlink(&root, &alias).unwrap();
-    assert!(DiskStore::open_for_test(&alias, LIMIT, KEY).is_err());
-    assert!(DiskStore::open_for_test(&root, LIMIT, KEY).is_err());
+    assert!(DiskStore::open(&alias, LIMIT).is_err());
+    assert!(DiskStore::open(&root, LIMIT).is_err());
     assert!(outside.exists());
 }
 
@@ -318,12 +311,12 @@ fn disk_cache_private_directory() {
 fn disk_cache_exclusive_lock() {
     const CHILD: &str = "UZU_TEST_DISK_CACHE_LOCK";
     if let Some(root) = std::env::var_os(CHILD) {
-        assert!(DiskStore::open_for_test(Path::new(&root), LIMIT, KEY).is_err());
+        assert!(DiskStore::open(Path::new(&root), LIMIT).is_err());
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let pin = store.try_pin(id).unwrap();
     drop(store);
@@ -334,36 +327,35 @@ fn disk_cache_exclusive_lock() {
         .unwrap();
     assert!(status.success());
     drop(pin);
-    assert!(DiskStore::open_for_test(&root, LIMIT, KEY).is_ok());
+    assert!(DiskStore::open(&root, LIMIT).is_ok());
 }
 
 #[test]
-fn disk_cache_does_not_create_another_key() {
+fn disk_cache_ignores_legacy_records_without_reading_a_key() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     assert!(DiskStore::open(&root, 0).is_err());
     assert!(!root.exists());
-    let store = DiskStore::open_with(&root, LIMIT, |new| {
-        assert!(new);
-        Ok(KEY)
-    })
-    .unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     drop(store);
-    let bytes = fs::read(path(&root, id)).unwrap();
-    let missing = DiskStore::open_with(&root, 1, |new| {
-        assert!(!new);
-        Err(io::ErrorKind::PermissionDenied.into())
-    });
-    assert!(missing.is_err());
-    assert_eq!(fs::read(path(&root, id)).unwrap(), bytes);
+    let file = path(&root, id);
+    let mut legacy = fs::read(&file).unwrap();
+    legacy[..8].copy_from_slice(b"UZUPFX01");
+    fs::write(&file, &legacy).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
+    assert!(store.headers().is_empty());
+    assert_eq!(store.stats().bytes, legacy.len() as u64);
+    let new_id = put(&store, 2);
+    assert_eq!(read(&store, new_id).unwrap(), [2, 2]);
+    assert_eq!(fs::read(&file).unwrap(), legacy);
 }
 
 #[test]
 fn disk_cache_refuses_a_replaced_temporary_file() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let outside = tmp.path().join("outside");
     fs::write(&outside, b"intact").unwrap();
@@ -386,7 +378,7 @@ fn disk_cache_refuses_a_replaced_temporary_file() {
 fn disk_cache_limit_includes_skipped_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     drop(store);
     // Simulate private records with an incompatible layout.
@@ -402,7 +394,7 @@ fn disk_cache_limit_includes_skipped_files() {
             .write_all(b"unknown!")
             .unwrap();
     }
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     assert_eq!(store.headers().len(), 1);
     let pin = store.try_pin(id).unwrap();
     assert!(store.put(&header(2, 2), 2, |_| panic!()).is_err());
@@ -419,23 +411,23 @@ fn disk_cache_bad_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(store.put(&header(2, 2), 2, |out| out.write_all(&[2, 2])).is_err());
     assert!(store.try_pin(id).is_none());
     drop(store);
-    assert!(DiskStore::open_for_test(&root, LIMIT, KEY).is_err());
+    assert!(DiskStore::open(&root, LIMIT).is_err());
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(path(&root, id), fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(DiskStore::open_for_test(&root, LIMIT, KEY).is_err());
+    assert!(DiskStore::open(&root, LIMIT).is_err());
 }
 
 #[test]
 fn disk_cache_rename_never_overwrites_a_destination() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let mut destination = PathBuf::new();
     let result = store.put(&header(2, 2), 2, |out| {
@@ -459,11 +451,11 @@ fn disk_cache_failed_unlink_blocks_another_save() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let size = store.stats().bytes;
     drop(store);
-    let store = DiskStore::open_for_test(&root, 2 * size, KEY).unwrap();
+    let store = DiskStore::open(&root, 2 * size).unwrap();
     let failed = store.put(&header(2, 2), 2, |out| {
         out.write_all(&[2, 2])?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
@@ -476,7 +468,7 @@ fn disk_cache_failed_unlink_blocks_another_save() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
     drop(store);
-    let store = DiskStore::open_for_test(&root, 2 * size, KEY).unwrap();
+    let store = DiskStore::open(&root, 2 * size).unwrap();
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     put(&store, 3);
     assert_eq!(store.stats().bytes, 2 * size);
@@ -487,11 +479,11 @@ fn disk_cache_failed_unlink_blocks_another_save() {
 fn disk_cache_missing_section_fails_before_eviction() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     let size = store.stats().bytes;
     drop(store);
-    let store = DiskStore::open_for_test(&root, size, KEY).unwrap();
+    let store = DiskStore::open(&root, size).unwrap();
     for (metadata_len, state_len) in [(0, 2), (2, 0)] {
         let invalid = Header {
             metadata_len,
@@ -506,10 +498,10 @@ fn disk_cache_missing_section_fails_before_eviction() {
 }
 
 #[test]
-fn disk_cache_skips_authenticated_header_without_metadata() {
+fn disk_cache_skips_checksummed_header_without_metadata() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     let id = put(&store, 1);
     drop(store);
     let other = [13; 32];
@@ -519,10 +511,9 @@ fn disk_cache_skips_authenticated_header_without_metadata() {
         state_len: 2,
         ..header(2, 2)
     };
-    let key = blake3::derive_key("uzu prefix-cache v1 encryption", &KEY);
-    super::record::seal(&mut file, &key, other, &invalid, |out| out.write_all(&[2, 2])).unwrap();
+    super::record::write_record(&mut file, other, &invalid, |out| out.write_all(&[2, 2])).unwrap();
     drop(file);
-    let store = DiskStore::open_for_test(&root, LIMIT, KEY).unwrap();
+    let store = DiskStore::open(&root, LIMIT).unwrap();
     assert!(store.try_pin(other).is_none());
     assert_eq!(store.headers().len(), 1);
     assert_eq!(read(&store, id).unwrap(), [1, 1]);
@@ -1008,7 +999,7 @@ mod lifecycle {
         ) -> Self {
             let gates = Arc::new(Gates::default());
             let model = instance(gates.clone()).await;
-            let store = Arc::new(DiskStore::open_for_test(root, limit, KEY).unwrap());
+            let store = Arc::new(DiskStore::open(root, limit).unwrap());
             let routing = Routing::for_test(store.clone(), [3; 32], [4; 32]);
             let disk = DiskCache::new(store, budget);
             let worker = disk.clone();

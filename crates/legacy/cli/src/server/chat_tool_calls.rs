@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -200,13 +200,116 @@ pub fn oai_tool_call(
     }
 }
 
-pub fn reply_tool_calls(
-    message: &ChatMessage,
-    types: &ToolParameterTypes,
-) -> Option<Vec<OaiToolCall>> {
-    let tool_calls = message.tool_calls();
-    (!tool_calls.is_empty())
-        .then(|| tool_calls.iter().map(|tool_call| oai_tool_call(None, &coerce_tool_call(tool_call, types))).collect())
+// Authorization follows tool_choice for this request. Historical tool calls and
+// the schemas used for type coercion cannot grant access to a tool.
+pub(super) struct ReplyTools {
+    pub names: HashSet<String>,
+    pub types: ToolParameterTypes,
+}
+
+impl ReplyTools {
+    fn check_name(
+        &self,
+        name: &str,
+    ) -> Result<(), ChatSessionError> {
+        if name.is_empty() || !self.names.contains(name) {
+            return Err(ChatSessionError::backend("Model requested an unavailable tool"));
+        }
+        Ok(())
+    }
+
+    fn checked_call(
+        &self,
+        call: &ToolCall,
+        ids: &mut HashSet<String>,
+    ) -> Result<ToolCall, ChatSessionError> {
+        self.check_name(&call.name)?;
+        let id = call.identifier.as_deref().unwrap_or_default();
+        if id.is_empty() || !ids.insert(id.to_owned()) || parsed_arguments(&call.arguments.json).is_none() {
+            return Err(ChatSessionError::backend("Model returned an invalid tool call"));
+        }
+        Ok(coerce_tool_call(call, &self.types))
+    }
+
+    pub fn reply_tool_calls(
+        &self,
+        message: &ChatMessage,
+    ) -> Result<Option<Vec<OaiToolCall>>, ChatSessionError> {
+        let calls = message.tool_calls();
+        if calls.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = HashSet::new();
+        calls
+            .iter()
+            .map(|call| self.checked_call(call, &mut ids).map(|call| oai_tool_call(None, &call)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+}
+
+fn parsed_arguments(json: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .filter(|args| args.is_object() && args.get(uzu::session::chat::UNPARSED_ARGUMENTS_KEY).is_none())
+}
+
+#[derive(Default)]
+pub(super) struct StreamedToolCalls {
+    pending: HashMap<usize, ToolCallStreamer>,
+    completed: Vec<ToolCall>,
+    ids: HashSet<String>,
+}
+
+impl StreamedToolCalls {
+    pub fn update(
+        &mut self,
+        message: &ChatMessage,
+        tools: &ReplyTools,
+    ) -> Result<Vec<OaiToolCall>, ChatSessionError> {
+        let calls = message.tool_calls();
+        if !calls.starts_with(&self.completed) {
+            return Err(ChatSessionError::backend("Model revised a completed tool call"));
+        }
+        let mut deltas = Vec::new();
+        for (index, call) in calls.iter().enumerate().skip(self.completed.len()) {
+            let call = tools.checked_call(call, &mut self.ids)?;
+            deltas.push(match self.pending.remove(&index) {
+                Some(mut stream) => stream.finish(index, &call)?,
+                None => oai_tool_call(Some(index), &call),
+            });
+        }
+        self.completed = calls;
+        let candidates = message.content.iter().filter_map(|block| match block {
+            ChatContentBlock::ToolCallCandidate {
+                value,
+                ..
+            } => Some(value),
+            _ => None,
+        });
+        for (offset, value) in candidates.enumerate() {
+            let index = self.completed.len() + offset;
+            // Candidates carry partial markup as a JSON string document or a JSON object.
+            let raw = serde_json::from_str::<String>(&value.json).unwrap_or_else(|_| value.json.clone());
+            let stream = self.pending.entry(index).or_insert_with(ToolCallStreamer::new);
+            for delta in stream.update(index, &raw, &tools.types)? {
+                // The stream announces a complete name before any argument delta.
+                if !delta.function.name.is_empty() {
+                    tools.check_name(&delta.function.name)?;
+                }
+                deltas.push(delta);
+            }
+        }
+        Ok(deltas)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn has_completed(&self) -> bool {
+        !self.completed.is_empty()
+    }
 }
 
 // Bare-JSON formats (e.g. llama-3) stream a tool call as ordinary text and only rewrite
@@ -246,13 +349,8 @@ impl WireDeltas {
             .into_iter()
             .enumerate()
             .map(|(expected, (index, call))| {
-                let arguments = serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok()?;
-                if index != expected
-                    || call.id.is_empty()
-                    || call.function.name.is_empty()
-                    || !arguments.is_object()
-                    || arguments.get(uzu::session::chat::UNPARSED_ARGUMENTS_KEY).is_some()
-                {
+                let arguments = parsed_arguments(&call.function.arguments)?;
+                if index != expected || call.id.is_empty() || call.function.name.is_empty() {
                     return None;
                 }
                 Some(ToolCall {

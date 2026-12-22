@@ -367,7 +367,7 @@ async fn disk_cache_metrics_expose_storage_counts_without_private_data() {
     use crate::server::disk_cache::{self, DiskStore, identity::Routing, worker::DiskCache};
 
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(DiskStore::open_for_test(&temp.path().join("CANARY"), 1 << 20, [9; 32]).unwrap());
+    let store = Arc::new(DiskStore::open(&temp.path().join("CANARY"), 1 << 20).unwrap());
     let routing = Routing::for_test(store.clone(), [3; 32], [4; 32]);
     let dashboard = Dashboard::new("test".into(), None, true, false).with_disk(DiskMetrics {
         startup_ms: Some(24.),

@@ -258,6 +258,55 @@ async fn local_permission_model_reviews_each_proposal_without_executing_it() {
 }
 
 #[test]
+fn qwen4_tool_choice_changes_the_prompt_but_call_validation_uses_the_current_allowlist() {
+    use hanashi::chat::hanashi::{config::HanashiConfig, renderer::Renderer};
+    use shoji::types::basic::ToolCall;
+
+    let mut body = request();
+    body["tools"].as_array_mut().unwrap().push(json!({"name":"ReadFile","input_schema":{"type":"object"}}));
+    let parse = |choice: Value| {
+        let mut body = body.clone();
+        body["tool_choice"] = choice;
+        Input::parse(body, ThinkingSupport::Toggle(true), false).unwrap()
+    };
+    let mut all = parse(json!({"type":"auto"}));
+    let list = parse(json!({"type":"tool","name":"List"}));
+    let none = parse(json!({"type":"none"}));
+    let renderer = Renderer::new(HanashiConfig::Qwen4.resolve().unwrap().rendering);
+    let render = |req: &Input| renderer.render(&req.messages, true, None, None, None).unwrap();
+    let full = render(&all);
+    assert!(full.find("ReadFile").unwrap() < full.find("Be concise").unwrap());
+    assert!(!render(&list).contains("ReadFile"));
+    assert!(!render(&none).contains("<tools>"));
+
+    let allowed = ChatReply {
+        message: all.messages[3].clone(),
+        finish_reason: Some(ChatReplyFinishReason::ToolCalls),
+        stats: Default::default(),
+    };
+    let mixed = ChatReply {
+        message: allowed.message.clone().with_tool_call(ToolCall {
+            identifier: Some("toolu_b".into()),
+            name: "ReadFile".into(),
+            arguments: json!({}).into(),
+        }),
+        finish_reason: Some(ChatReplyFinishReason::ToolCalls),
+        stats: Default::default(),
+    };
+    assert_eq!(response::message(&all, &mixed, "msg").unwrap()["content"].as_array().unwrap().len(), 2);
+
+    // Simulate a stable declaration list. The response must reject the entire
+    // turn if even one requested call is no longer available.
+    all.tool_names = list.tool_names;
+    assert_eq!(render(&all), full);
+    assert_eq!(response::message(&all, &allowed, "msg").unwrap()["content"][0]["name"], "List");
+    assert!(response::message(&all, &mixed, "msg").is_err());
+    all.tool_names = none.tool_names;
+    assert_eq!(render(&all), full);
+    assert!(response::message(&all, &allowed, "msg").is_err());
+}
+
+#[test]
 fn no_undeclared_or_partial_call_is_sent_for_review() {
     let mut body = request();
     body["tool_choice"] = json!({"type":"none"});

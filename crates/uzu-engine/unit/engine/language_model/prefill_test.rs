@@ -7,9 +7,23 @@ fn scheduled_prefill_chunks_preserve_order_and_bound() {
     for length in [0, 1, 511, 512, 513, 716, 717, 1024, 4097, 124000] {
         let tokens = (0..length).collect::<Vec<u64>>();
         for ramp in [false, true] {
-            let chunks = prefill_token_chunks(&tokens, 512, ramp);
+            let chunks = prefill_token_chunks(&tokens, true, ramp);
             assert!(chunks.iter().all(|chunk| (1..=512).contains(&chunk.len())));
             assert!(chunks.into_iter().flatten().eq(tokens.iter()));
+        }
+    }
+}
+
+#[uzu_test]
+fn scheduled_prefill_preserves_batches_across_checkpoint_restores() {
+    let tokens = (0..3210).collect::<Vec<u64>>();
+    for ramp in [false, true] {
+        let plan = |tokens| prefill_token_chunks(tokens, true, ramp);
+        let full = plan(&tokens);
+        for split in (512..tokens.len()).step_by(512) {
+            let mut resumed = plan(&tokens[..split]);
+            resumed.extend(plan(&tokens[split..]));
+            assert_eq!(resumed, full);
         }
     }
 }

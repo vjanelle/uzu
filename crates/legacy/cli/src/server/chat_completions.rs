@@ -1,4 +1,4 @@
-use std::{collections::HashMap, pin::Pin, str::FromStr, sync::Arc};
+use std::{collections::HashSet, pin::Pin, str::FromStr, sync::Arc};
 
 use rocket::{
     Request, State,
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::Instrument;
 use uzu::{
-    session::chat::{ChatSession, ChatSessionError, ChatSessionStream, ChatSessionStreamChunk, UNPARSED_ARGUMENTS_KEY},
+    session::chat::{ChatSession, ChatSessionError, ChatSessionStream, ChatSessionStreamChunk},
     types::{
         basic::{BackendError, Grammar, ReasoningEffort, SamplingMethod, SamplingSeed},
         session::chat::{
@@ -31,9 +31,9 @@ use crate::{
     server::{
         ServerState,
         chat_tool_calls::{
-            OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, WireDeltas, backfill_tool_result_names,
-            choose_tools, coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text,
-            reply_tool_calls, to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
+            OaiTool, OaiToolCall, ReplyTools, StreamedToolCalls, WireDeltas, backfill_tool_result_names, choose_tools,
+            insert_tools_message, parse_parameter_text, to_tool_call, tool_call_result_block, tool_parameter_types,
+            withhold_stream_text,
         },
         content_part::{OaiContentPart, deserialize_message_content},
         dashboard::{Api, CacheStatus, Dashboard},
@@ -467,7 +467,7 @@ fn requested_reasoning_effort(
 pub(crate) fn build_messages(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
-) -> Result<Vec<ChatMessage>, MessageBuildError> {
+) -> Result<(Vec<ChatMessage>, HashSet<String>), MessageBuildError> {
     let tools =
         choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).map_err(MessageBuildError::ToolChoice)?;
     if let Some(message) = request.messages.iter().find(|message| message.has_image() && message.role != "user") {
@@ -494,7 +494,7 @@ pub(crate) fn build_messages(
     }
     backfill_tool_result_names(&mut messages);
     insert_tools_message(&mut messages, &tools);
-    Ok(messages)
+    Ok((messages, tools.iter().map(|tool| tool.function.name.clone()).collect()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -622,6 +622,26 @@ fn map_finish_reason(finish_reason: &ChatReplyFinishReason) -> String {
         ChatReplyFinishReason::Rejected => "content_filter",
     }
     .to_string()
+}
+
+// Keep the length signal for truncated calls. Never cache a partial batch
+// or report it as a completed set of calls.
+fn tool_turn_status(
+    reason: Option<&ChatReplyFinishReason>,
+    calls: bool,
+    pending: bool,
+) -> (String, bool, Vec<String>) {
+    let mut finish = reason.map(map_finish_reason).unwrap_or_else(|| "stop".to_string());
+    let complete = !pending && calls == (finish == "tool_calls");
+    if !complete && finish == "tool_calls" {
+        finish = "malformed_tool_call".to_string();
+    }
+    let notes = if complete {
+        Vec::new()
+    } else {
+        vec!["model generated unfinished tool call(s)".to_string()]
+    };
+    (finish, complete, notes)
 }
 
 fn usage_from_stats(
@@ -859,7 +879,7 @@ async fn run_blocking(
     model: String,
     created: i64,
     prefix_cache: bool,
-    parameter_types: ToolParameterTypes,
+    tools: ReplyTools,
     sender: mpsc::UnboundedSender<Vec<u8>>,
     mut log: RequestLog,
 ) {
@@ -941,28 +961,22 @@ async fn run_blocking(
         send_error_body(&sender, &oai_error_body(Status::InternalServerError, "no_response", "No response generated"));
         return;
     };
-    let tool_calls = reply_tool_calls(&reply.message, &parameter_types);
+    let mut tool_calls = match tools.reply_tool_calls(&reply.message) {
+        Ok(calls) => calls,
+        Err(error) => {
+            log.fail(&error.to_string());
+            send_error_body(&sender, &stream_error_body(&error));
+            return;
+        },
+    };
+    let pending = reply.message.content.iter().any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
+    let (finish_reason, complete, notes) =
+        tool_turn_status(reply.finish_reason.as_ref(), tool_calls.is_some(), pending);
+    if !complete {
+        tool_calls = None;
+    }
     // OpenAI sets content to null (not "") on tool call replies.
     let content = reply.message.text().or_else(|| tool_calls.is_none().then(String::new));
-    let mut finish_reason = reply.finish_reason.as_ref().map(map_finish_reason).unwrap_or_else(|| "stop".to_string());
-    // Calls the parser could not finalize must not execute as a partial batch.
-    // OpenAI has no finish reason for this; providers signal terminal errors with
-    // unrecognized reasons (pi maps them to a thrown provider error), so the turn
-    // fails loudly instead of stalling on an absent or incomplete tool_calls array.
-    let has_unfinished_candidates =
-        reply.message.content.iter().any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
-    if finish_reason == "tool_calls" && (tool_calls.is_none() || has_unfinished_candidates) {
-        finish_reason = "malformed_tool_call".to_string();
-    }
-    let wrapped_arguments =
-        reply.message.tool_calls().iter().filter(|call| call.arguments.json.contains(UNPARSED_ARGUMENTS_KEY)).count();
-    let mut notes = Vec::new();
-    if has_unfinished_candidates {
-        notes.push("model generated unfinished tool call(s)".to_string());
-    }
-    if wrapped_arguments > 0 {
-        notes.push(format!("{wrapped_arguments} tool call(s) with unparseable arguments"));
-    }
     log.finish(&finish_reason, Some(&reply.stats), notes);
     let response = ChatCompletionResponse {
         id,
@@ -981,7 +995,7 @@ async fn run_blocking(
         }],
         usage: usage_from_stats(&reply.stats, prefix_cache),
     };
-    if send_response(&sender, &response) && slot.capturing() {
+    if send_response(&sender, &response) && complete && slot.capturing() {
         let mut wire = WireDeltas::default();
         for call in response.choices[0].message.tool_calls.iter().flatten() {
             wire.push(call);
@@ -998,7 +1012,7 @@ async fn run_stream(
     model: String,
     created: i64,
     prefix_cache: bool,
-    parameter_types: ToolParameterTypes,
+    tools: ReplyTools,
     sender: mpsc::UnboundedSender<Event>,
     mut log: RequestLog,
 ) {
@@ -1010,7 +1024,7 @@ async fn run_stream(
         },
         slot = reservation.lease(&messages, prefix_cache) => slot,
     };
-    let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
+    let has_tools = !tools.names.is_empty();
     log.turn.cache = Some(cache);
     log.turn.activate();
     tokio::select! {
@@ -1054,15 +1068,11 @@ async fn run_stream(
     let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
-    let mut emitted_tool_calls = 0usize;
+    let mut tool_calls = StreamedToolCalls::default();
     let mut wire = slot.capturing().then(WireDeltas::default);
     let mut terminal = None;
-    let mut tool_call_streamers: HashMap<usize, ToolCallStreamer> = HashMap::new();
     let mut final_text = String::new();
-    let mut finish_reason = "stop".to_string();
     let mut final_stats: Option<ChatReplyStats> = None;
-    let mut final_had_candidates = false;
-    let mut wrapped_arguments = 0usize;
     let mut errored = false;
 
     loop {
@@ -1135,87 +1145,18 @@ async fn run_stream(
                     }
                 }
 
-                let finished_count = reply.message.tool_calls().len();
-                let candidates = reply.message.content.iter().filter_map(|block| match block {
-                    ChatContentBlock::ToolCallCandidate {
-                        value,
-                        ..
-                    } => Some(value),
-                    _ => None,
-                });
-                for (offset, value) in candidates.enumerate() {
-                    let index = finished_count + offset;
-                    // Candidates carry partial markup as a JSON string document or a JSON object.
-                    let raw = serde_json::from_str::<String>(&value.json).unwrap_or_else(|_| value.json.clone());
-                    let deltas = tool_call_streamers.entry(index).or_insert_with(ToolCallStreamer::new).update(
-                        index,
-                        &raw,
-                        &parameter_types,
-                    );
-                    let deltas = match deltas {
-                        Ok(deltas) => deltas,
-                        Err(error) => {
-                            let message = error.to_string();
-                            let _ = sender.send(Event::data(
-                                serde_json::to_string(&oai_error_body(Status::BadRequest, "backend_error", &message))
-                                    .unwrap_or_default(),
-                            ));
-                            cancel_and_drain(&stream).await;
-                            log.fail(&message);
-                            return;
-                        },
-                    };
-                    for delta in deltas {
-                        if let Some(wire) = &mut wire {
-                            wire.push(&delta);
-                        }
-                        let sent = sender.send(Event::data(chunk_json(
-                            &id,
-                            &model,
-                            created,
-                            StreamDelta {
-                                tool_calls: Some(vec![delta]),
-                                ..StreamDelta::default()
-                            },
-                            None,
-                            None,
-                        )));
-                        if sent.is_err() {
-                            cancel_and_drain(&stream).await;
-                            log.fail("client disconnected");
-                            return;
-                        }
-                    }
-                }
-
-                let tool_calls = reply.message.tool_calls();
-                while emitted_tool_calls < tool_calls.len() {
-                    let index = emitted_tool_calls;
-                    emitted_tool_calls += 1;
-                    if tool_calls[index].arguments.json.contains(UNPARSED_ARGUMENTS_KEY) {
-                        wrapped_arguments += 1;
-                    }
-                    let call = coerce_tool_call(&tool_calls[index], &parameter_types);
-                    let delta = match tool_call_streamers.remove(&index) {
-                        Some(mut streamer) => match streamer.finish(index, &call) {
-                            Ok(delta) => delta,
-                            Err(error) => {
-                                let message = error.to_string();
-                                let _ = sender.send(Event::data(
-                                    serde_json::to_string(&oai_error_body(
-                                        Status::BadRequest,
-                                        "backend_error",
-                                        &message,
-                                    ))
-                                    .unwrap_or_default(),
-                                ));
-                                cancel_and_drain(&stream).await;
-                                log.fail(&message);
-                                return;
-                            },
-                        },
-                        None => oai_tool_call(Some(index), &call),
-                    };
+                let deltas = match tool_calls.update(&reply.message, &tools) {
+                    Ok(deltas) => deltas,
+                    Err(error) => {
+                        cancel_and_drain(&stream).await;
+                        log.fail(&error.to_string());
+                        let body = stream_error_body(&error);
+                        let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
+                        errored = true;
+                        break;
+                    },
+                };
+                for delta in deltas {
                     if let Some(wire) = &mut wire {
                         wire.push(&delta);
                     }
@@ -1238,17 +1179,9 @@ async fn run_stream(
                 }
 
                 terminal = reply.finish_reason.clone();
-                if let Some(reason) = &reply.finish_reason {
-                    finish_reason = map_finish_reason(reason);
-                }
                 log.turn.progress(&reply.stats);
                 final_stats = Some(reply.stats.clone());
                 final_text = text;
-                final_had_candidates = reply
-                    .message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
             },
             ChatSessionStreamChunk::ToolResults {
                 ..
@@ -1267,6 +1200,8 @@ async fn run_stream(
         }
     }
 
+    let (finish_reason, complete, notes) =
+        tool_turn_status(terminal.as_ref(), tool_calls.has_completed(), tool_calls.has_pending());
     if !errored {
         // Flush withheld text that survived in the final message.
         // Text that was reclassified into tool calls is gone from it and stays suppressed.
@@ -1290,19 +1225,6 @@ async fn run_stream(
                 return;
             }
         }
-        // Same guard as the blocking path: calls the parser could not finalize must not
-        // execute as a partial batch, so the turn reports a malformed tool call instead of
-        // stalling on an absent or incomplete tool_calls array.
-        if finish_reason == "tool_calls" && (emitted_tool_calls == 0 || final_had_candidates) {
-            finish_reason = "malformed_tool_call".to_string();
-        }
-        let mut notes = Vec::new();
-        if final_had_candidates {
-            notes.push("model generated unfinished tool call(s)".to_string());
-        }
-        if wrapped_arguments > 0 {
-            notes.push(format!("{wrapped_arguments} tool call(s) with unparseable arguments"));
-        }
         log.finish(&finish_reason, final_stats.as_ref(), notes);
         let usage = final_stats
             .as_ref()
@@ -1318,7 +1240,7 @@ async fn run_stream(
     }
     if sender.send(Event::data("[DONE]")).is_ok()
         && !errored
-        && !final_had_candidates
+        && complete
         && let Some(wire) = wire
     {
         slot.complete(terminal.as_ref(), wire.finish());
@@ -1383,7 +1305,7 @@ pub async fn handle_chat_completions(
         && request.messages.iter().flat_map(|message| message.tool_calls.iter().flatten()).any(|call| {
             !serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok_and(|value| value.is_object())
         });
-    let messages = match build_messages(&request, chat.thinking_support) {
+    let (messages, names) = match build_messages(&request, chat.thinking_support) {
         Ok(messages) => messages,
         Err(error) => {
             let param = error.param();
@@ -1419,45 +1341,26 @@ pub async fn handle_chat_completions(
 
     // The parser keeps every argument the text the model wrote; the declared
     // schemas restore the types when replies cross back into the OpenAI wire format.
-    let parameter_types = tool_parameter_types(request.tools.as_deref());
+    let tools = ReplyTools {
+        names,
+        types: tool_parameter_types(request.tools.as_deref()),
+    };
     let model = response_model(request.model, &state.model_name);
 
     let id = request_info.id.as_str().to_owned();
     if is_stream {
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(
-                reservation,
-                messages,
-                config,
-                id,
-                model,
-                created,
-                chat.prefix_cache,
-                parameter_types,
-                sender,
-                log,
-            )
-            .in_current_span(),
+            run_stream(reservation, messages, config, id, model, created, chat.prefix_cache, tools, sender, log)
+                .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
         ChatCompletionResult::Stream(EventStream::from(body).heartbeat(std::time::Duration::from_secs(3)))
     } else {
         let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(
-            run_blocking(
-                reservation,
-                messages,
-                config,
-                id,
-                model,
-                created,
-                chat.prefix_cache,
-                parameter_types,
-                sender,
-                log,
-            )
-            .in_current_span(),
+            run_blocking(reservation, messages, config, id, model, created, chat.prefix_cache, tools, sender, log)
+                .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> = Box::pin(response_bytes(receiver, false));
         // Hand the body to Rocket immediately so it can write keepalives and

@@ -548,7 +548,7 @@ mod isolation {
         use shoji::types::basic::ToolCall;
         let temp = tempfile::tempdir().unwrap();
         let routing = Arc::new(Routing::for_test(
-            Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
+            Arc::new(DiskStore::open(&temp.path().join("cache"), 1 << 20).unwrap()),
             [1; 32],
             [2; 32],
         ));
@@ -635,7 +635,7 @@ mod isolation {
         use crate::server::disk_cache::{DiskStore, identity::Routing};
         let temp = tempfile::tempdir().unwrap();
         let routing = Arc::new(Routing::for_test(
-            Arc::new(DiskStore::open_for_test(&temp.path().join("cache"), 1 << 20, [3; 32]).unwrap()),
+            Arc::new(DiskStore::open(&temp.path().join("cache"), 1 << 20).unwrap()),
             [1; 32],
             [2; 32],
         ));
@@ -684,12 +684,12 @@ mod isolation {
             request_info::ServerKey,
         };
         let root = tempfile::tempdir().unwrap();
-        let store = Arc::new(DiskStore::open_for_test(&root.path().join("cache"), 1 << 20, [7; 32]).unwrap());
+        let store = Arc::new(DiskStore::open(&root.path().join("cache"), 1 << 20).unwrap());
         let backend = instance(Echo::default()).await;
         let key = ServerKey::new(None).unwrap();
         let address = "127.0.0.1".parse().unwrap();
         assert!(!identity::eligible(&backend, &key, address));
-        assert!(identity::namespace(&backend, &key, Api::OpenAI, store.lookup_key()).is_err());
+        assert!(identity::namespace(&backend, &key, Api::OpenAI).is_err());
         let guard = identity::ArtifactGuard::capture(root.path()).unwrap();
         assert!(Routing::new(&backend, &key, address, store.clone(), &guard).is_err());
         let routing = Routing::for_test(store.clone(), [1; 32], [2; 32]);
@@ -897,9 +897,29 @@ fn disk_cache_options_and_limits() {
         parse(&[]).unwrap().command,
         Some(Commands::Server {
             prefix_cache_disk_gib: 0,
+            no_tool_midpoint: false,
             ..
         })
     ));
+    assert!(matches!(
+        parse(&["--tool-midpoint"]).unwrap().command,
+        Some(Commands::Server {
+            tool_midpoint: true,
+            ..
+        })
+    ));
+    assert!(parse(&["--tool-midpoint", "--no-prefix-cache"]).is_err());
+    assert!(matches!(
+        parse(&["--no-tool-midpoint"]).unwrap().command,
+        Some(Commands::Server {
+            tool_midpoint: false,
+            no_tool_midpoint: true,
+            ..
+        })
+    ));
+    assert!(parse(&["--tool-midpoint", "--no-tool-midpoint"]).is_err());
+    assert!(parse(&["--no-prefix-cache"]).is_ok());
+    assert!(parse(&["--shared-prefix-mib", "0"]).is_ok());
     assert!(matches!(
         parse(&["--prefix-cache-disk-gib", "32"]).unwrap().command,
         Some(Commands::Server {

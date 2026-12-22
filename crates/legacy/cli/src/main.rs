@@ -63,7 +63,13 @@ enum Commands {
         /// RAM for shared tools and system prefixes, within --prefix-cache-mib. Set 0 to disable sharing.
         #[arg(long)]
         shared_prefix_mib: Option<usize>,
-        /// Maximum encrypted disk cache size in GiB. Set 0 to disable persistence.
+        /// Keep a midpoint checkpoint for long Qwen4 tool lists (enabled by default with sharing).
+        #[arg(long, conflicts_with_all = ["no_prefix_cache", "no_tool_midpoint"])]
+        tool_midpoint: bool,
+        /// Skip the midpoint checkpoint and keep other prefix caching enabled.
+        #[arg(long)]
+        no_tool_midpoint: bool,
+        /// Maximum unencrypted disk cache size in GiB. Set 0 to disable persistence.
         #[arg(long, default_value_t = 0)]
         prefix_cache_disk_gib: u64,
         /// Reuse a slot's state when the new prompt extends its history (enabled by default).
@@ -115,6 +121,8 @@ async fn run(cli: Cli) -> Result<()> {
             queue_depth,
             prefix_cache_mib,
             shared_prefix_mib,
+            tool_midpoint,
+            no_tool_midpoint,
             prefix_cache_disk_gib,
             prefix_cache,
             no_prefix_cache,
@@ -132,6 +140,7 @@ async fn run(cli: Cli) -> Result<()> {
                 queue_depth,
                 prefix_cache_mib,
                 shared_prefix_mib,
+                tool_midpoint || !no_tool_midpoint,
                 prefix_cache_disk_gib,
                 (prefix_cache || !no_prefix_cache) && prefix_cache_mib > 0,
                 verbose_file_log,

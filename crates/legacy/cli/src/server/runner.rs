@@ -54,6 +54,7 @@ pub async fn run_server(
     queue_depth: usize,
     prefix_cache_mib: usize,
     shared_prefix_mib: Option<usize>,
+    tool_midpoint: bool,
     prefix_cache_disk_gib: u64,
     prefix_cache: bool,
     verbose_file_logs: bool,
@@ -191,10 +192,7 @@ pub async fn run_server(
             let result = tokio::task::spawn_blocking(move || {
                 let _checkpoint = checkpoint;
                 let root = dirs::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join(".cache/uzu/prefix-cache");
-                #[cfg(not(test))]
                 let store = DiskStore::open(&root, disk_limit)?;
-                #[cfg(test)]
-                let store = DiskStore::open_for_test(&root, disk_limit, [123; 32])?;
                 let hash = std::time::Instant::now();
                 let routing = Routing::new(&instance, &key, address, Arc::new(store), &guard)?;
                 Ok::<_, std::io::Error>((routing, hash.elapsed()))
@@ -210,7 +208,7 @@ pub async fn run_server(
                 },
                 Ok(Err(e)) => {
                     disk_metrics.disabled_reason = Some(match e.kind() {
-                        std::io::ErrorKind::PermissionDenied => "key_or_permissions",
+                        std::io::ErrorKind::PermissionDenied => "permissions",
                         std::io::ErrorKind::WouldBlock => "cache_locked",
                         std::io::ErrorKind::InvalidData => "invalid_data",
                         _ => "storage_or_fingerprint",
@@ -317,6 +315,7 @@ pub async fn run_server(
                     shared_budget,
                     routing.as_deref(),
                     disk.clone(),
+                    tool_midpoint,
                 ))
             })
         } else {
@@ -444,6 +443,7 @@ async fn disk_cache_test_server() -> Result<()> {
         value("UZU_TEST_QUEUE_DEPTH", "32").parse()?,
         value("UZU_TEST_RAM_MIB", "8192").parse()?,
         std::env::var("UZU_TEST_SHARED_MIB").ok().map(|n| n.parse()).transpose()?,
+        value("UZU_TEST_TOOL_MIDPOINT", "1") == "1",
         value("UZU_TEST_DISK_GIB", "32").parse()?,
         true,
         false,

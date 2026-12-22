@@ -361,7 +361,7 @@ fn test_delta_net_update_sigmoid_gate() {
 
 // DeltaNetPrefill + NormGate
 
-fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
+pub(in super::super) fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
     in_proj: &[T],
     a_log: &[f32],
     dt_bias: &[f32],

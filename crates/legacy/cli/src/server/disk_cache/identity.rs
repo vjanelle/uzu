@@ -132,7 +132,7 @@ impl ArtifactGuard {
     ) -> io::Result<Digest> {
         self.check(root)?;
         // A checkout record verifies only file lengths. Hash the contents.
-        let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX01 UZUC-1 UZUM-1 history-2");
+        let mut hash = Hasher::new_derive_key("uzu prefix UZUPFX02 UZUC-1 UZUM-1 history-2");
         field(&mut hash, layout);
         for &name in ARTIFACTS {
             let file = match File::open(root.join(name)) {
@@ -166,11 +166,9 @@ impl ArtifactGuard {
     fn model_key(
         &self,
         instance: &ChatInstance,
-        lookup_key: &Digest,
     ) -> io::Result<Digest> {
         let layout = layout(instance).ok_or(io::ErrorKind::Unsupported)?;
-        let digest = self.fingerprint(Path::new(&instance.reference()), &layout)?;
-        Ok(*blake3::keyed_hash(lookup_key, &digest).as_bytes())
+        self.fingerprint(Path::new(&instance.reference()), &layout)
     }
 }
 
@@ -193,10 +191,9 @@ pub fn namespace(
     instance: &ChatInstance,
     server_key: &ServerKey,
     api: Api,
-    lookup_key: &[u8; 32],
 ) -> io::Result<[u8; 32]> {
     let guard = ArtifactGuard::capture(Path::new(&instance.reference()))?;
-    Ok(scope(&guard.model_key(instance, lookup_key)?, server_key, api))
+    Ok(scope(&guard.model_key(instance)?, server_key, api))
 }
 
 pub struct Routing {
@@ -232,7 +229,7 @@ impl Routing {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // The two APIs share a single pass over the weights.
-        let key = before_load.model_key(instance, store.lookup_key())?;
+        let key = before_load.model_key(instance)?;
         Ok(Self {
             store,
             openai: scope(&key, server_key, Api::OpenAI),

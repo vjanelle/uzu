@@ -56,6 +56,7 @@ impl State for Accepted {
 struct ModelStub {
     tokenizer: Arc<Tokenizer>,
     inputs: Arc<StdMutex<Vec<Vec<u64>>>>,
+    boundaries: Arc<StdMutex<[usize; 2]>>,
     reply: &'static str,
 }
 
@@ -84,6 +85,7 @@ impl BackendInstance for ModelStub {
             "Done.<|im_end|>"
         };
         self.inputs.lock().unwrap().push(input.tokens.clone());
+        *self.boundaries.lock().unwrap() = config.prefill_boundaries;
         state.0.extend_from_slice(&input.tokens);
         let tokens = self.tokenizer.encode(reply, false).unwrap();
         // The model can sample a spelling that differs from a fresh tokenization.
@@ -147,6 +149,7 @@ async fn session(reply: &'static str) -> (ChatSession, Arc<ModelStub>) {
     let backend = Arc::new(ModelStub {
         tokenizer: Arc::new(tokenizer),
         inputs: Arc::default(),
+        boundaries: Arc::default(),
         reply,
     });
     let encoding = serde_json::to_value(EncodingConfig::Hanashi {
@@ -431,6 +434,28 @@ async fn shared_prompt_stops_before_user_and_preserves_usage() {
     all.extend(&backend.inputs.lock().unwrap()[0]);
     assert_eq!(all, full);
     assert!(chat.on_fresh_prompt(|_, _, _, _| unreachable!()).is_err());
+}
+
+#[tokio::test]
+async fn prompt_batches_match_without_sharing_and_after_partial_restore() {
+    let mut messages = request();
+    messages[0] = messages[0].clone().with_text("Stable instructions.".repeat(50));
+    let (control, expected) = session("Done.<|im_end|>").await;
+    control.reply(messages.clone(), ChatReplyConfig::default()).await.unwrap();
+    let [tools, instructions] = *expected.boundaries.lock().unwrap();
+    assert!(instructions > 512);
+    assert!(instructions < expected.inputs.lock().unwrap()[0].len());
+    for restored in [0, 512] {
+        let (chat, backend) = session("Done.<|im_end|>").await;
+        chat.on_fresh_prompt(move |state, ids, _, _| {
+            (state as &mut dyn Any).downcast_mut::<Accepted>().unwrap().0 = ids[..restored].to_vec();
+            Ok((restored, restored))
+        })
+        .unwrap();
+        chat.reply(messages.clone(), ChatReplyConfig::default()).await.unwrap();
+        assert_eq!(*backend.boundaries.lock().unwrap(), [tools.saturating_sub(restored), instructions - restored]);
+        assert_eq!(backend.inputs.lock().unwrap()[0], expected.inputs.lock().unwrap()[0][restored..]);
+    }
 }
 
 #[tokio::test]

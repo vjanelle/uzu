@@ -25,8 +25,13 @@ pub struct TokenStreamMetrics {
     pub num_tokens_returned: usize,
 }
 
+/// Scheduled text prefill and shared checkpoints use the same block size.
+pub const PREFILL_BLOCK: usize = 512;
+
 pub struct StreamConfig {
     pub priority: bool,
+    /// Ends of the tool and instruction frames in the remaining text. Zero means absent.
+    pub prefill_boundaries: [usize; 2],
     pub reply: ChatReplyConfig,
     /// Generated marker after which grammar constraints apply; absent means immediate enforcement.
     pub grammar_trigger: Option<String>,

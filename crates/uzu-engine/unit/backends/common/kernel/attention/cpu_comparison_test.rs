@@ -337,6 +337,110 @@ fn attention_large_tree_and_f32() {
 }
 
 #[uzu_test]
+fn hybrid_suffix_replay_after_one_token_edit() {
+    use super::super::gdn::delta_net_test::run_prefill_with_norm_gate_typed;
+    use crate::backends::common::gpu_types::activation_type::ActivationType;
+
+    // One CPU DeltaNet head feeds one quantized causal attention head. Use synthetic
+    // post-convolution projections and identity Q/K/V to isolate cache dependencies.
+    const D: usize = 128;
+    const STRIDE: usize = 4 * D + 2;
+    const EDIT: usize = 7;
+    const SUFFIX: usize = 20;
+    const HISTORY: usize = EDIT + 1 + SUFFIX;
+    let mut rng = SmallRng::seed_from_u64(7);
+    let input: Vec<f32> = (0..(HISTORY + 1) * STRIDE).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let prefill = |rows: &[f32], state: &[f32]| {
+        run_prefill_with_norm_gate_typed::<Cpu, f32>(
+            rows,
+            &[-3.0],
+            &[0.0],
+            &[1.0; D],
+            state,
+            1,
+            1,
+            D,
+            D,
+            rows.len() / STRIDE,
+            ActivationType::SIGMOID,
+        )
+    };
+    let attend = |rows: &[f32], cached: usize| {
+        let config = AttentionKernelConfig {
+            head_dim: D as u32,
+            num_groups: 1,
+            num_q_heads: 1,
+            has_sinks: false,
+            gate_row_stride: None,
+            is_kv_cache_ring: false,
+            is_causal: true,
+            sliding_window_size: None,
+            scale: None,
+            data_type: DataType::F32,
+            sparse_compression_ratio: None,
+        };
+        let qkv: Vec<_> = rows.chunks_exact(D).flat_map(|row| row.repeat(3)).collect();
+        let nodes = [[0u32; 4]; HISTORY + 1];
+        let (out, _) = run_with_inputs::<Cpu, f32>(
+            config,
+            KVCacheState::new(cached as u32, None),
+            bytemuck::cast_slice(&nodes[cached..]),
+            false,
+            Some(&qkv),
+            None,
+            None,
+        );
+        out[out.len() - D..].to_vec()
+    };
+    let max_error = |a: &[f32], b: &[f32]| {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()));
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+
+    // Exact control. Restore the prefix and replay the edited token, suffix and next query.
+    let zero = vec![0.0; D * D];
+    let (cold, cold_state) = prefill(&input, &zero);
+    let reference = attend(&cold, 0);
+    let (mut replay, checkpoint) = prefill(&input[..EDIT * STRIDE], &zero);
+    let (tail, replay_state) = prefill(&input[EDIT * STRIDE..], &checkpoint);
+    replay.extend(tail);
+    assert_eq!(cold_state, replay_state);
+    assert_eq!(cold, replay);
+    assert_eq!(reference, attend(&replay, HISTORY));
+
+    // Two previous requests differ from the target at the same token. Hold the
+    // target fixed and vary only which previous request supplied the stale state.
+    let outputs = [-1.0, 1.0].map(|value| {
+        let mut donor = input[..HISTORY * STRIDE].to_vec();
+        donor[EDIT * STRIDE + 2 * D..EDIT * STRIDE + 3 * D].fill(value);
+        let (old, old_state) = prefill(&donor, &zero);
+
+        // Stale recurrence only. All historical attention rows are current.
+        let (query, _) = prefill(&input[HISTORY * STRIDE..], &old_state);
+        let mut mixed = replay.clone();
+        mixed[HISTORY * D..].copy_from_slice(&query);
+        let state_error = max_error(&reference, &attend(&mixed, HISTORY));
+        assert!(state_error > 1e-5);
+
+        // Stale attention only. Repair the edited token and 1 of 20 suffix rows.
+        // Keep the next query and its K/V exact.
+        let stale = (EDIT + 2) * D..HISTORY * D;
+        let mut mixed = replay.clone();
+        mixed[stale.clone()].copy_from_slice(&old[stale]);
+        let output = attend(&mixed, HISTORY);
+        let kv_error = max_error(&reference, &output);
+        assert!(kv_error > 1e-5);
+        eprintln!(
+            "donor {value:+}, max absolute output error with stale recurrence {state_error}, stale KV {kv_error}"
+        );
+        output
+    });
+    let difference = max_error(&outputs[0], &outputs[1]);
+    assert!(difference > 1e-5);
+    eprintln!("max absolute difference between stale KV donors {difference}");
+}
+
+#[uzu_test]
 fn attention_single_query() {
     let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[[0, 0, 0, u32::MAX]]);
     for dim in [64, 128, 256, 512] {

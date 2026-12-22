@@ -75,6 +75,11 @@ OpenAI and Anthropic chat requests accept any nonempty model ID. Replies and str
 If an OpenAI request omits the ID or leaves it blank, the reply uses the loaded model name.
 The server always runs the model you selected at startup.
 
+For OpenAI tool calls, the server checks each function name against the tools selected for the current request.
+`tool_choice: "none"` disables all tools. A named choice permits only that function.
+For streaming replies, wait for the final `tool_calls` finish reason before executing any call.
+Discard the entire batch if the stream reports an error or ends early.
+
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
@@ -128,7 +133,7 @@ These limits do not apply to dedicated decision servers.
 
 On macOS Metal, the local Qwen4-35B-A3B-M model with DFlash can reuse a prompt prefix across separate chats.
 The server checks for a matching conversation first. A new chat can reuse a checkpoint of at least 512 identical leading tokens.
-The server checks RAM first. It checks encrypted disk storage only if you enable it and no shared prefix matches in RAM.
+The server checks RAM first. It checks disk storage only if you enable it and no shared prefix matches in RAM.
 
 Qwen4 places tool definitions before system text. Keep the tool order stable and put variable details at the end of the system text.
 A change near the start can prevent reuse of all later tokens. The first request can take longer while the server creates checkpoints.
@@ -141,9 +146,22 @@ With disk caching enabled, the server can save tool definitions and system instr
 By default, checkpoints can use one eighth of the RAM budget, up to 1024 MiB.
 They borrow unused space and return it on eviction. Set `--shared-prefix-mib` below `--prefix-cache-mib` to change this limit.
 Use `--shared-prefix-mib 0` to disable only sharing. Use `--no-prefix-cache` to disable all reuse.
+
+By default, shared caching keeps an extra checkpoint in RAM for Qwen4 tool frames of at least 1,024 tokens.
+The server rounds half the frame length down to a multiple of 512 tokens.
+If a later tool changes, the server can restore that exact prefix and recompute all subsequent tokens.
+An edit before the checkpoint prevents that match. The server never reuses a stale suffix.
+
+Use `--no-tool-midpoint` to disable only this checkpoint. Existing commands with `--tool-midpoint` still work.
+The checkpoint uses the shared memory budget and can increase the first request time.
+The server discards unused midpoint checkpoints first when it needs space.
+The server uses the same prefill batches with and without the midpoint. Each Qwen4 instruction frame starts a new sequence of 512-token batches.
+Metal sums the router scores and expert outputs in a fixed order. For Qwen4, a 512-token batch uses 32 MiB more temporary storage for expert outputs.
+Older disk records are incompatible with this calculation. The first request after this change must rebuild the cache.
+These changes reduce variation with greedy sampling. Different hardware, concurrent requests and sampling settings can still change replies.
 Claude Code needs no configuration change.
 
-### Encrypted disk cache
+### Disk cache
 
 Disk caching is off by default. Set `--prefix-cache-disk-gib` to a positive whole number to enable it.
 Use a local Qwen4-35B-A3B-M model with the bundled DFlash draft on macOS Metal.
@@ -173,20 +191,28 @@ If the client cannot supply the complete history, the server can miss the cache.
 * Set `--prefix-cache-disk-gib 0` to disable disk reuse. Set `--prefix-cache-mib 0` or use `--no-prefix-cache` to disable both tiers.
   These settings leave existing files in place.
 
-The encrypted files can contain sensitive messages, reasoning and tool results. Keep the directory private.
-Verbose file logs can also contain prompts, replies and token IDs. Cache encryption does not protect these logs.
-The local macOS Keychain stores the encryption key. If the key or directory lock is unavailable, the server uses RAM only.
-If you lose the key, existing records cannot be recovered. The server does not replace the key while those records exist.
+**The disk cache stores data without encryption.** Files can contain messages, reasoning, tool results, token IDs and model state.
+The cache does not access the macOS Keychain. The server cannot reuse old encrypted records.
+Keep `~/.cache/uzu/prefix-cache/` private. The server requires owner-only permissions (directory `0700`, files `0600`).
+If the directory fails the permission check or the server cannot lock it, the server uses RAM only.
+BLAKE3 checksums detect accidental corruption. Anyone with write access can change the data and calculate new checksums.
+Verbose file logs can also contain prompts, replies and token IDs.
 To clear the cache, stop the server. Remove only `~/.cache/uzu/prefix-cache/`. Keep the model directories.
 
 To test restart latency from a source checkout, use a local model and the offline Cargo dependencies.
-The script runs test servers with temporary storage and a test key. It checks warm reads only.
+The script runs test servers with temporary storage and a temporary API key. It checks warm reads only.
 
 ```bash
 export TEST_MODEL="$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M"
 python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL"
 python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL" --shared-only
+python3 scripts/disk-prefix-cache.py --model "$TEST_MODEL" --tool-edits
 ```
+
+The `--tool-edits` test compares the default cache with the same cache after you disable the midpoint checkpoint.
+It checks the tool name and typed arguments after edits to the description and schema.
+It compares reply text, reasoning, serialized arguments and output length. It reports the median time to the first token for three late edits.
+Both runs disable disk caching.
 
 ### Live dashboard
 
@@ -212,7 +238,7 @@ The `shared_prefix` object in `/dashboard/metrics` contains these values.
 **First token** measures time from request arrival to the first generated output.
 It includes input processing, queue time and any restore. The chart retains the model's separate time to first token.
 The `disk` object in `/dashboard/metrics` reports usage, limits, counts, writer memory and the reason for disabled storage.
-Read and write times accumulate since startup. Write time includes the state digest and the encrypted write.
+Read and write times accumulate since startup. Write time includes the state digest, checksums and file write.
 The startup and fingerprint times exclude model loading.
 
 | Cache status | Meaning |

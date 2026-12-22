@@ -65,11 +65,8 @@ uuid.workspace = true
 uzu = { workspace = true, default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-ring = "0.17.14"
+getrandom.workspace = true
 rustix = { version = "1.1.5", features = ["fs", "process"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7.0"
 
 [lints]
 workspace = true

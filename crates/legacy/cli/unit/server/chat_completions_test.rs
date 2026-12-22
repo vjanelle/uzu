@@ -22,6 +22,20 @@ fn client_model_is_a_reply_label_with_a_loaded_model_fallback() {
 }
 
 #[test]
+fn incomplete_tool_batches_keep_the_finish_reason_and_cannot_be_cached() {
+    let reason = Some(&ChatReplyFinishReason::ToolCalls);
+    for (calls, pending) in [(false, false), (true, true), (false, true)] {
+        let (finish, complete, _) = tool_turn_status(reason, calls, pending);
+        assert_eq!(finish, "malformed_tool_call");
+        assert!(!complete);
+    }
+    let (finish, complete, notes) = tool_turn_status(Some(&ChatReplyFinishReason::Length), true, true);
+    assert_eq!(finish, "length");
+    assert!(!complete && !notes.is_empty());
+    assert_eq!(tool_turn_status(reason, true, false), ("tool_calls".into(), true, vec![]));
+}
+
+#[test]
 fn response_format_maps_to_grammar() {
     assert!(reply_config(r#"{"messages":[]}"#).grammar.is_none());
     assert!(reply_config(r#"{"messages":[],"response_format":{"type":"text"}}"#).grammar.is_none());
@@ -126,7 +140,7 @@ fn messages_with_support(
     json: &str,
     thinking_support: ThinkingSupport,
 ) -> Vec<ChatMessage> {
-    build_messages(&request(json), thinking_support).expect("valid request")
+    build_messages(&request(json), thinking_support).expect("valid request").0
 }
 
 #[test]

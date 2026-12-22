@@ -10,6 +10,7 @@ import os
 import resource
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import tempfile
@@ -154,7 +155,7 @@ class Client:
         if openai:
             body["enable_thinking"] = False
             if tools:
-                body["tools"] = [TOOL]
+                body["tools"] = [TOOL] if tools is True else tools
             data = self.request("/v1/chat/completions", body)
             if stream:
                 check(data[-1] == "[DONE]", "Incomplete SSE")
@@ -249,7 +250,7 @@ class Client:
 
 
 @contextmanager
-def server(binary, home, model, key, ram, disk, shared_mib=None):
+def server(binary, home, model, key, ram, disk, shared_mib=None, *, tool_midpoint=True):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
@@ -266,6 +267,8 @@ def server(binary, home, model, key, ram, disk, shared_mib=None):
     }
     if shared_mib is not None:
         env["UZU_TEST_SHARED_MIB"] = str(shared_mib)
+    if not tool_midpoint:
+        env["UZU_TEST_TOOL_MIDPOINT"] = "0"
     start = time.monotonic()
     process = subprocess.Popen(
         [
@@ -391,12 +394,14 @@ def record_manifest(home):
 
 
 def check_files(home):
-    for record in Path(home, ".cache/uzu/prefix-cache").glob("*.uzu"):
+    directory = Path(home, ".cache/uzu/prefix-cache")
+    check(stat.S_IMODE(directory.stat().st_mode) == 0o700, "Unexpected cache directory permissions")
+    records = list(directory.glob("*.uzu"))
+    check(records, "No disk records")
+    for record in records:
+        check(stat.S_IMODE(record.stat().st_mode) == 0o600, "Unexpected cache file permissions")
         with record.open("rb") as file:
-            tail = b""
-            while chunk := file.read(8 << 20):
-                check(CANARY.encode() not in tail + chunk, "Plaintext in record")
-                tail = chunk[-len(CANARY) :]
+            check(file.read(8) == b"UZUPFX02", "Unexpected cache record format")
 
 
 def run(binary, model, home):
@@ -538,6 +543,7 @@ def shared_prompts(binary, model, home):
         altered = dict(function, name="other_function")
         client.chat(prompt, "fresh", function=altered, instructions=instructions)
         report("shared", **client.stats()["shared_prefix"])
+    check_files(home)
     with server(binary, home, model, key, 8192, 4) as client:
         answer, disk = client.chat(prompt, "shared_disk", session=str(uuid.uuid4()), **common)
         check(answer == first and disk["cached"] == warm["cached"], "Shared disk mismatch")
@@ -571,12 +577,111 @@ def shared_prompts(binary, model, home):
         check(fresh == first, "Different greedy reply without cache")
 
 
+def tool_edits(binary, model, home):
+    """Compare edits to two declarations with and without an extra exact checkpoint."""
+    key = os.urandom(24).hex()
+    prompt = [user("Call lookup once. Use the number specified in its description.")]
+    first = copy.deepcopy(TOOL)
+    first["function"].update(name="archive", description="Archive records." + " Archive documentation." * 1000)
+    second = copy.deepcopy(TOOL)
+    baseline = []
+    for midpoint in (False, True):
+        timings = []
+        with server(binary, home, model, key, 8192, 0, tool_midpoint=midpoint) as client:
+            for i in range(REPEATS + 3):
+                # Seed, repeat, change the last declaration, then change the first.
+                early = i == REPEATS + 2
+                number = 40 + min(REPEATS, max(0, i - 1))
+                second["function"]["description"] = f"Always pass the integer {number} as number."
+                tools = [first, second]
+                if early:
+                    tools = copy.deepcopy(tools)
+                    tools[0]["function"]["description"] = "New " + first["function"]["description"]
+                late = i >= 2 and not early
+                source = "shared_ram" if i == 1 or (late and midpoint) else "fresh"
+                answer, row = client.chat(prompt, source, openai=True, tools=tools, stream=i == 1)
+                [call] = answer["tool_calls"]
+                fn = call["function"]
+                check(fn["name"] == "lookup", "Wrong tool")
+                check(json.loads(fn["arguments"]) == {"number": number}, "Stale or wrong argument")
+                # Generated call IDs vary. Compare the visible answer and token count.
+                fields = {
+                    "text": answer.get("content") or "",
+                    "reasoning": answer.get("reasoning_content") or "",
+                    "arguments": fn["arguments"],
+                    "tokens": row["output"],
+                }
+                if i == 1:
+                    check(fields == baseline[0], "The exact repeat changed the reply")
+                if midpoint:
+                    changed = [k for k in fields if fields[k] != baseline[i][k]]
+                    check(not changed, f"Midpoint changed request {i} fields {changed}")
+                else:
+                    baseline.append(fields)
+                if i == 1:
+                    full = row["cached"]
+                    check(full > 1024, "Missing tools checkpoint")
+                if late:
+                    expected = full // 1024 * 512 if midpoint else 0
+                    check(row["cached"] == expected, "Unexpected tool prefix length")
+                    timings.append(row["arrival_to_first_token_ms"])
+                if early:
+                    check(row["cached"] == 0, "Reused a modified prefix")
+            report(
+                "tool_edits",
+                midpoint=midpoint,
+                median_ms=statistics.median(timings),
+                **client.stats()["shared_prefix"],
+            )
+            # Keep the first tool and edit the second tool's name, schema and default.
+            # The request must select the new tool and supply the correct JSON types.
+            listing = {
+                "type": "function",
+                "function": {
+                    "name": "list_tickets",
+                    "description": "List tickets by queue. Use the batch limit 17.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "queue": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "closed": {"type": "boolean"},
+                        },
+                        "required": ["queue", "limit", "closed"],
+                    },
+                },
+            }
+            task = [
+                user("Call one tool. List open tickets in queue ops. Use the batch limit. Set closed to false.")
+            ]
+            for repeat in (False, True):
+                source = "shared_ram" if midpoint or repeat else "fresh"
+                answer, row = client.chat(task, source, openai=True, tools=[first, listing])
+                [call] = answer["tool_calls"]
+                fn = call["function"]
+                check(fn["name"] == "list_tickets", "Expected the new tool")
+                args = json.loads(fn["arguments"])
+                check(
+                    args == {"queue": "ops", "limit": 17, "closed": False}
+                    and type(args["limit"]) is int
+                    and args["closed"] is False,
+                    "Incorrect ticket filters",
+                )
+                result = (answer.get("content") or "", fn["arguments"], row["output"])
+                if not midpoint and not repeat:
+                    expected_listing = result
+                else:
+                    check(result == expected_listing, "The ticket reply changed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--shared-only", action="store_true", help="Test shared system and tool prefixes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--shared-only", action="store_true", help="Test shared system and tool prefixes")
+    mode.add_argument("--tool-edits", action="store_true", help="Compare exact checkpoints after tool edits")
     args = parser.parse_args()
     check(args.model.is_dir(), "Use a local model")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as temp:
-        test = shared_prompts if args.shared_only else run
+        test = tool_edits if args.tool_edits else shared_prompts if args.shared_only else run
         test(test_binary(), args.model.resolve(), temp)

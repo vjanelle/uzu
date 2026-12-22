@@ -6,7 +6,10 @@ use std::{
 };
 
 use futures::{FutureExt, executor::block_on};
-use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
+use shoji::{
+    traits::backend::chat_token::{PREFILL_BLOCK, TokenStreamMetrics},
+    types::session::vision::VisionImage,
+};
 
 use crate::{
     backends::common::{
@@ -289,9 +292,15 @@ fn plan_ngram_prefill_chunks(
 
 fn prefill_token_chunks(
     tokens: &[u64],
-    max_batch: usize,
+    scheduled: bool,
     use_ngram_ramp: bool,
 ) -> Vec<&[u64]> {
+    // A checkpoint can end after any full block. Keep all earlier batch
+    // shapes independent of the length of the suffix and of cache hits.
+    if scheduled {
+        return tokens.chunks(PREFILL_BLOCK).collect();
+    }
+    let max_batch = ATTENTION_SUFFIX_CAPACITY as usize;
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -393,16 +402,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
-        // NOTE: this is required for attention correctness (hardcoded suffix
-        // capacity). This is really bad design, attention should be rewritten to
-        // allow on-demand suffix length
-        // A server prompt yields the GPU between chunks, even if a decode
-        // stream arrives after we planned this prompt.
-        let batch_size = if cancelled.is_some() {
-            512
-        } else {
-            ATTENTION_SUFFIX_CAPACITY as usize
-        };
+        let scheduled = cancelled.is_some();
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
@@ -412,7 +412,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             match part {
                 LanguageModelInput::Tokens(tokens) => {
                     total_input_length += tokens.len();
-                    for chunk in prefill_token_chunks(tokens, batch_size, use_ngram_ramp) {
+                    for chunk in prefill_token_chunks(tokens, scheduled, use_ngram_ramp) {
                         max_batch_length = max_batch_length.max(chunk.len());
                         number_of_batches += 1;
                     }
@@ -447,7 +447,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         // Only the last nonempty text chunk supplies logits for sampling.
-        let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
+        let mut last_chunks = prefill_token_chunks(last_tokens, scheduled, use_ngram_ramp);
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
         let new_context_length = prefill_end - final_chunk.len() as u32;
@@ -468,7 +468,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let prefix_steps = prefill_parts
             .flat_map(|part| match part {
-                LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, batch_size, use_ngram_ramp)
+                LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, scheduled, use_ngram_ramp)
                     .into_iter()
                     .map(LanguageModelInput::Tokens)
                     .collect::<Vec<_>>(),

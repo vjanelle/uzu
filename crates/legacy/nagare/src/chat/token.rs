@@ -16,8 +16,8 @@ use shoji::{
             Error,
             chat_message::{Output, ToolCallState},
             chat_token::{
-                Backend, Instance as ChatTokenBackendInstance, StreamConfig, StreamImage, StreamInput, StreamOutput,
-                TokenStreamMetrics,
+                Backend, Instance as ChatTokenBackendInstance, PREFILL_BLOCK, StreamConfig, StreamImage, StreamInput,
+                StreamOutput, TokenStreamMetrics,
             },
         },
     },
@@ -212,7 +212,9 @@ impl Session {
         // The parser always sees the complete request. Only the model skips the
         // shared rows. Keep newly computed checkpoint rows in the prefill count.
         let mut total_tokens_input = self.input.tokens.len();
-        if let Some(prepare) = self.prepare_prompt.take()
+        let mut prefill_boundaries = [0; 2];
+        let prepare = self.prepare_prompt.take();
+        if (prepare.is_some() || (self.qwen4 && total_tokens_input > PREFILL_BLOCK))
             && cached_tokens_input == 0
             && self.input.images.is_empty()
             && self.instance.max_context_length().is_some_and(|max| total_tokens_input < max)
@@ -227,29 +229,45 @@ impl Session {
                 .position(|t| t.is_special && t.value == "<|im_end|>")
                 .map_or(0, |i| i + 1);
             let prefix = &self.input.tokens[..instructions.len()];
-            match prepare(self.state.as_mut(), prefix, tools_end, &cancel_token) {
-                Ok((processed, cached)) if processed <= prefix.len() && cached <= processed => {
-                    self.input.tokens.drain(..processed);
-                    cached_tokens_input = cached;
-                    total_tokens_input -= cached;
-                    if processed == cached {
-                        // As for a session restore, report only actual inference time.
-                        time_prefill_start = Instant::now();
-                    }
-                },
-                _ => {
-                    // Never continue from a partially imported or cancelled backend.
-                    self.state = match self.instance.state().await {
-                        Ok(state) => state,
-                        Err(error) => return error_stream(error.into()),
-                    };
-                },
+            // Preserve frame boundaries even if sharing is off, a writer is busy,
+            // or a restore fails. A different batch shape can change MoE routing.
+            if prefix.len() >= PREFILL_BLOCK {
+                prefill_boundaries = [
+                    if tools_end >= PREFILL_BLOCK {
+                        tools_end
+                    } else {
+                        0
+                    },
+                    prefix.len(),
+                ];
+            }
+            if let Some(prepare) = prepare {
+                match prepare(self.state.as_mut(), prefix, tools_end, &cancel_token) {
+                    Ok((processed, cached)) if processed <= prefix.len() && cached <= processed => {
+                        self.input.tokens.drain(..processed);
+                        prefill_boundaries = prefill_boundaries.map(|end| end.saturating_sub(processed));
+                        cached_tokens_input = cached;
+                        total_tokens_input -= cached;
+                        if processed == cached {
+                            // As for a session restore, report only actual inference time.
+                            time_prefill_start = Instant::now();
+                        }
+                    },
+                    _ => {
+                        // Never continue from a partially imported or cancelled backend.
+                        self.state = match self.instance.state().await {
+                            Ok(state) => state,
+                            Err(error) => return error_stream(error.into()),
+                        };
+                    },
+                }
             }
         }
         let instance = self.instance.as_ref();
         let cancel_token = cancel_token.child_token();
         let stream_config = StreamConfig {
             priority: self.priority,
+            prefill_boundaries,
             reply: config.clone(),
             grammar_trigger: self.encoding.grammar_trigger().map(str::to_owned),
         };

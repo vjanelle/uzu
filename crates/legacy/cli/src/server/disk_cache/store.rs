@@ -16,26 +16,6 @@ use super::{
 const MAX_RECORDS: usize = 4096;
 const FREE_FLOOR: u64 = 5 << 30;
 
-#[cfg(target_os = "macos")]
-fn local_key(new: bool) -> io::Result<Id> {
-    use security_framework::os::macos::keychain::SecKeychain;
-    const SERVICE: &str = "ai.trymirai.uzu.prefix-cache";
-    const ACCOUNT: &str = "local-v1";
-    const ITEM_NOT_FOUND: i32 = -25300;
-    let unavailable = || io::Error::new(io::ErrorKind::PermissionDenied, "Cache key unavailable");
-    let keychain = SecKeychain::default().map_err(|_| unavailable())?;
-    match keychain.find_generic_password(SERVICE, ACCOUNT) {
-        Ok((password, _)) => password.as_ref().try_into().map_err(|_| unavailable()),
-        Err(e) if new && e.code() == ITEM_NOT_FOUND => {
-            let key = record::random_id()?;
-            // Add only. A concurrent creator must never lose its key.
-            keychain.add_generic_password(SERVICE, ACCOUNT, &key).map_err(|_| unavailable())?;
-            Ok(key)
-        },
-        Err(_) => Err(unavailable()),
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub bytes: u64,
@@ -134,8 +114,6 @@ impl Drop for Pending {
 
 pub struct DiskStore {
     shared: Arc<Shared>,
-    encryption: Id,
-    lookup: Id,
     // Keep writes disabled after a failed cleanup until startup accounts for
     // every file again. The reader can still use committed records.
     writer: Mutex<bool>,
@@ -148,41 +126,9 @@ impl DiskStore {
         root: &Path,
         limit: u64,
     ) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        return Self::open_with(root, limit, local_key);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (root, limit);
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
-
-    #[cfg(test)]
-    pub fn open_for_test(
-        root: &Path,
-        limit: u64,
-        key: Id,
-    ) -> io::Result<Self> {
-        Self::open_with(root, limit, |_| Ok(key))
-    }
-
-    #[cfg(test)]
-    pub fn set_free_for_test(
-        &mut self,
-        bytes: u64,
-    ) {
-        self.free = Some(bytes);
-    }
-
-    pub(super) fn open_with(
-        root: &Path,
-        limit: u64,
-        key: impl FnOnce(bool) -> io::Result<Id>,
-    ) -> io::Result<Self> {
         Self::open_with_free(
             root,
             limit,
-            key,
             #[cfg(test)]
             None,
         )
@@ -191,7 +137,6 @@ impl DiskStore {
     pub(super) fn open_with_free(
         root: &Path,
         limit: u64,
-        key: impl FnOnce(bool) -> io::Result<Id>,
         #[cfg(test)] free: Option<u64>,
     ) -> io::Result<Self> {
         if limit == 0 {
@@ -199,19 +144,15 @@ impl DiskStore {
         }
         let dir = Directory::lock(root)?;
         let ids = dir.records(MAX_RECORDS)?;
-        let secret = key(ids.is_empty())?;
-        let encryption = blake3::derive_key("uzu prefix-cache v1 encryption", &secret);
-        let lookup = blake3::derive_key("uzu prefix-cache v1 lookup", &secret);
         let mut index = Index::default();
         index.stats.limit = limit;
-        let mut auth_failed = false;
         for id in ids {
             let file = dir.read(id)?;
             let meta = file.metadata()?;
             index.stats.bytes = index.stats.bytes.checked_add(meta.len()).ok_or(io::ErrorKind::InvalidData)?;
             index.stats.entries += 1;
-            match Reader::open(file, &encryption, id, |file, _| {
-                // Only the authenticated length can establish truncation or trailing bytes.
+            match Reader::open(file, id, |file, _| {
+                // Only the checked length can establish truncation or trailing bytes.
                 if dir.remove_corrupt(id, file).is_ok() {
                     index.stats.bytes -= meta.len();
                     index.stats.entries -= 1;
@@ -221,21 +162,15 @@ impl DiskStore {
                 Ok(reader) => index.insert(id, reader.header, meta.len(), meta.modified()?),
                 Err(e) => match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => (),
-                    io::ErrorKind::PermissionDenied => auth_failed = true,
                     _ => return Err(e),
                 },
             }
-        }
-        if auth_failed && index.entries.is_empty() {
-            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let store = Self {
             shared: Arc::new(Shared {
                 dir,
                 index: Mutex::new(index),
             }),
-            encryption,
-            lookup,
             writer: Mutex::new(false),
             #[cfg(test)]
             free,
@@ -248,8 +183,12 @@ impl DiskStore {
         self.shared.index.lock().unwrap().stats
     }
 
-    pub fn lookup_key(&self) -> &Id {
-        &self.lookup
+    #[cfg(test)]
+    pub fn set_free_for_test(
+        &mut self,
+        bytes: u64,
+    ) {
+        self.free = Some(bytes);
     }
 
     pub(super) fn track(
@@ -326,7 +265,7 @@ impl DiskStore {
         let id = record::random_id()?;
         self.reserve(bytes)?;
         let mut temp = self.shared.dir.temporary(id, &mut cleanup_failed)?;
-        record::seal(&mut temp.file, &self.encryption, id, header, write)?;
+        record::write_record(&mut temp.file, id, header, write)?;
         let meta = temp.file.metadata()?;
         if meta.len() != bytes {
             return Err(io::ErrorKind::InvalidData.into());
@@ -370,7 +309,7 @@ impl DiskStore {
         &self,
         id: Id,
     ) -> Option<PinnedRecord> {
-        self.claim(id)?.open(self)
+        self.claim(id)?.open()
     }
 }
 
@@ -382,12 +321,9 @@ pub(super) struct Claim {
 
 impl Claim {
     // Open the file only after releasing both index locks.
-    pub(super) fn open(
-        self,
-        store: &DiskStore,
-    ) -> Option<PinnedRecord> {
+    pub(super) fn open(self) -> Option<PinnedRecord> {
         let file = self.shared.dir.read(self.id).ok()?;
-        let reader = Reader::open(file, &store.encryption, self.id, |file, actual| {
+        let reader = Reader::open(file, self.id, |file, actual| {
             if actual == self.header {
                 self.invalidate(file);
             }
@@ -397,16 +333,9 @@ impl Claim {
                 reader,
                 claim: self,
             }),
-            Err(e)
-                if !matches!(
-                    e.kind(),
-                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                None
-            },
+            Err(e) if !matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => None,
             _ => {
-                // Keep the file and its charge when the header cannot authenticate.
+                // Keep the file and its charge when the header fails validation.
                 // Do not use the stale header for matching or duplicate detection.
                 self.shared.index.lock().unwrap().entries.remove(&self.id);
                 None
@@ -468,7 +397,7 @@ impl Read for PinnedRecord {
         out: &mut [u8],
     ) -> io::Result<usize> {
         let result = self.reader.read(out);
-        // Only a malformed or unauthenticated payload invalidates its file.
+        // Only a malformed payload or checksum mismatch invalidates its file.
         // Keep cancelled reads, history mismatches and transient I/O errors.
         if self.reader.corrupt_payload {
             self.claim.invalidate(&self.reader.file);
