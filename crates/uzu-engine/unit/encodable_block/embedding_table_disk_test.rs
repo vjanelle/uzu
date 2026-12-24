@@ -115,6 +115,10 @@ fn lookup_reuses_rows_read_ahead() {
     let ahead = start_lookup(&[(&table, [30, 4, 9])], None);
     let rows = start_lookup(&lookups, Some(ahead)).finish().expect("lookup");
     assert_eq!(rows, lookup(&lookups).expect("lookup"));
+    let all = start_lookup(&lookups, None);
+    let reused = start_lookup(&lookups, Some(all));
+    assert_eq!(reused.reads.len(), 1, "already available rows should not queue an empty read");
+    assert_eq!(reused.finish().unwrap(), rows);
 }
 
 #[uzu_test]

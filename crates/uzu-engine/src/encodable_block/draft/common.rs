@@ -269,6 +269,15 @@ impl<B: Backend> DraftModel<B> {
         })
     }
 
+    /// Only rows inside the final window can contribute to draft attention.
+    pub(crate) fn skips_prefill_rows(
+        &self,
+        context_length: u32,
+        end: u32,
+    ) -> bool {
+        self.attention_window.is_some_and(|window| end.checked_sub(context_length).is_some_and(|n| n >= window))
+    }
+
     /// `prefill_end` is the context length at the end of the prefill that these rows belong to, if any.
     pub fn encode_accept(
         &self,
@@ -290,7 +299,7 @@ impl<B: Backend> DraftModel<B> {
         assert!(context_length <= self.max_context_length, "draft context exceeds configured RoPE capacity");
 
         // Prefill rows that end before the draft attention window of the prefill's end are never read.
-        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
+        if prefill_end.is_some_and(|end| self.skips_prefill_rows(context_length, end)) {
             for layer_state in state.layer_states.iter_mut() {
                 (layer_state.mixer.as_mut() as &mut dyn Any)
                     .downcast_mut::<AttentionState<B>>()

@@ -82,6 +82,24 @@ fn scheduled_batch_respects_speculative_overlap_and_row_limit() {
 
 #[cfg(backend = "metal")]
 #[uzu_test]
+fn pipeline_only_records_ahead_for_a_single_prompt() {
+    let batcher = super::DecodeBatcher::<Cpu>::new();
+    let _first = batcher.prefill_pass();
+    assert!(batcher.can_pipeline_prefill());
+    let second = batcher.prefill_pass();
+    assert!(!batcher.can_pipeline_prefill());
+    drop(second);
+    let idle = batcher.register();
+    assert!(!batcher.can_pipeline_prefill());
+    drop(idle);
+    let running = batcher.decode_pass();
+    assert!(!batcher.can_pipeline_prefill());
+    drop(running);
+    assert!(batcher.can_pipeline_prefill());
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
 fn scheduled_prefill_reserves_time_only_for_running_passes() {
     use std::time::Duration;
 
@@ -101,6 +119,14 @@ fn scheduled_prefill_reserves_time_only_for_running_passes() {
     drop(waiting.now_or_never().unwrap().unwrap());
 
     let _running = batcher.decode_pass();
+    let concurrent = batcher.decode_pass();
+    let turn = block_on(batcher.prefill_turn()).unwrap();
+    let mut waiting_for_pass = Box::pin(batcher.yield_to_decode(turn, Duration::from_secs(10)));
+    assert!(waiting_for_pass.as_mut().now_or_never().is_none());
+    // One completed pass must not end the time reserved for other decoders.
+    drop(concurrent);
+    assert!(waiting_for_pass.now_or_never().is_none());
+
     let turn = block_on(batcher.prefill_turn()).unwrap();
     let mut yielding = Box::pin(batcher.yield_to_decode(turn, Duration::from_secs(10)));
     assert!(yielding.as_mut().now_or_never().is_none());

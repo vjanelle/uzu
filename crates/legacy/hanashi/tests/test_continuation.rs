@@ -18,6 +18,7 @@ fn encoding_with_eos(
     config: HanashiConfig,
     eos: &str,
 ) -> HanashiEncodingImpl {
+    let qwen4 = config == HanashiConfig::Qwen4;
     let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -41,6 +42,9 @@ fn encoding_with_eos(
         markers.push(image_pad.clone());
     }
     tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
+    if qwen4 {
+        return HanashiEncodingImpl::new(HanashiConfig::Qwen4, Arc::new(tokenizer)).unwrap();
+    }
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id(eos);
     HanashiEncodingImpl::new(
@@ -260,6 +264,30 @@ fn formatting_and_sampled_token_ids_survive_repeated_tool_continuations() {
                 assert!(matches!(encoding.state().messages.last().unwrap().role, ChatRole::Assistant {}));
             }
         }
+    }
+}
+
+#[test]
+fn qwen4_continuation_isolates_the_reply_and_keeps_sampled_ids() {
+    let mut encoding = encoding(HanashiConfig::Qwen4);
+    let mut history = history();
+    encoding.encode(history.clone()).unwrap();
+    for _ in 0..2 {
+        decode(&mut encoding, "inspect  <|im_end|>");
+        history.push(encoding.state().messages.last().unwrap().clone());
+        history.push(ChatMessage::user().with_text("Explain <tool_response>literal</tool_response>.".into()));
+        let original = encoding.state().clone();
+        let mut edited = history.clone();
+        edited[2] = ChatMessage::user().with_text("Different request.".into());
+        assert!(encoding.try_append(&edited).unwrap().is_none());
+        assert_eq!(*encoding.state(), original);
+
+        let suffix = encoding.try_append(&history).unwrap().unwrap();
+        assert!(encoding.state().tokens.starts_with(&original.tokens));
+        assert_eq!(encoding.state().tokens.len(), original.tokens.len() + suffix.len());
+        assert_eq!(&encoding.state().messages[..history.len()], history);
+        assert_eq!(encoding.state().messages.len(), history.len() + 1);
+        assert_eq!(encoding.state().messages.last().unwrap().role, ChatRole::Assistant {});
     }
 }
 

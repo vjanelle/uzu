@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub struct HanashiEncodingImpl {
+    qwen4: bool,
     capabilities: ChatModelCapabilities,
     config: HanashiResolvedConfig,
     tokenizer: Arc<Tokenizer>,
@@ -71,6 +72,7 @@ impl HanashiEncodingImpl {
         let renderer = Renderer::new(resolved_config.rendering.clone());
         let validator = Validator::new(resolved_config.ordering.clone());
         Ok(Self {
+            qwen4: matches!(config, HanashiConfig::Qwen4),
             capabilities: config.capabilities()?,
             config: resolved_config,
             tokenizer,
@@ -135,43 +137,16 @@ impl EncodingTrait for HanashiEncodingImpl {
             self.parser.reset();
             self.validator.validate_next(&ChatRole::Assistant {})?;
             self.state.messages.push(ChatMessage::assistant());
-        } else if self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
+        } else if self.qwen4 || self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
             // Parse from the generation prompt's open frame. Re-parsing history
             // can reinterpret literal markup as tool results or merge assistant
             // turns, so it must not determine the boundary of the new reply.
             // Tool continuations can share a frame with the preceding call and
             // result (e.g. FunctionGemma), and still need that parser context.
-            let prompt_tokens: Vec<_> = self
-                .parser
-                .reduction()
-                .state()
-                .sections
-                .last()
-                .ok_or(SynchronizationError::Desynchronization)?
-                .tokens()
-                .into_iter()
-                .cloned()
-                .collect();
-            self.parser.reset();
-            for token in &prompt_tokens {
-                self.parser.push_bulk(token)?;
-            }
-
-            // Reserve a separate reply so synchronization preserves the final history message.
-            self.validator.validate_next(&ChatRole::Assistant {})?;
-            self.state.messages.push(ChatMessage::assistant());
+            self.start_reply()?;
         }
 
-        // Set tool context after any parser reset, before extraction uses it.
-        let tools_declared = self
-            .state
-            .messages
-            .iter()
-            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })));
-        if tools_declared {
-            self.parser.set_variable("tools", serde_json::Value::Bool(true));
-        }
-
+        self.set_tool_context();
         self.parser.flush_extraction();
         self.update_messages_from_parser_state()?;
 
@@ -369,10 +344,44 @@ impl HanashiEncodingImpl {
         })
     }
 
+    fn set_tool_context(&mut self) {
+        // Set tool context after any parser reset, before extraction uses it.
+        let tools_declared = self
+            .state
+            .messages
+            .iter()
+            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })));
+        if tools_declared {
+            self.parser.set_variable("tools", serde_json::Value::Bool(true));
+        }
+    }
+
+    fn start_reply(&mut self) -> Result<(), Error> {
+        let prompt_tokens: Vec<_> = self
+            .parser
+            .reduction()
+            .state()
+            .sections
+            .last()
+            .ok_or(SynchronizationError::Desynchronization)?
+            .tokens()
+            .into_iter()
+            .cloned()
+            .collect();
+        self.parser.reset();
+        for token in &prompt_tokens {
+            self.parser.push_bulk(token)?;
+        }
+
+        // Reserve a separate reply so synchronization preserves the final history message.
+        self.validator.validate_next(&ChatRole::Assistant {})?;
+        self.state.messages.push(ChatMessage::assistant());
+        Ok(())
+    }
+
     fn update_messages_from_parser_state(&mut self) -> Result<(), Error> {
-        let value = self.parser.state().value.clone();
-        let messages =
-            serde_json::from_value::<Vec<StreamedMessage>>(value).map_err(|_| Error::InvalidStreamedContent)?;
+        let messages = <Vec<StreamedMessage> as serde::Deserialize>::deserialize(&self.parser.state().value)
+            .map_err(|_| Error::InvalidStreamedContent)?;
         let rendering_config = &self.config.rendering;
 
         let mut streamed_messages: Vec<ChatMessage> = Vec::new();

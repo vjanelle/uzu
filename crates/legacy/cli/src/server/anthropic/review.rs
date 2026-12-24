@@ -626,6 +626,10 @@ impl Reviewer {
                 let (instance, measure_energy, system) = (instance.clone(), *measure_energy, system.clone());
                 let task = tokio::spawn(async move {
                     let _slot = slot;
+                    // The slot lock covers both initialization and the complete review.
+                    if let Some(session) = cell.get() {
+                        session.reset().await.map_err(|_| "chat_reset")?;
+                    }
                     let session = cell
                         .get_or_try_init(|| async {
                             let session = ChatSession::with_instance_and_energy(&instance, measure_energy).await?;

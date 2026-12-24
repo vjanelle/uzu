@@ -155,7 +155,9 @@ pub fn start_lookup<'a>(
             }
         })
         .collect();
-    reads.push(file::start_read_exact_at(new_reads));
+    if !new_reads.is_empty() {
+        reads.push(file::start_read_exact_at(new_reads));
+    }
     PendingLookup {
         tables,
         unique_index,

@@ -10,7 +10,9 @@ use self::{
     gated::{GatedResidualConnection, GatedResidualHead},
 };
 use crate::{
-    backends::common::{Backend, Buffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES},
+    backends::common::{
+        Backend, Buffer, BufferMut, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+    },
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
     data_type::DataType,
     encodable_block::{
@@ -33,6 +35,8 @@ pub enum ResidualStream<B: Backend> {
     /// Multi-stream gated residual with an optional deferred write fused into the next read.
     Gated {
         stream: B::ScratchBuffer,
+        // A batched mixer owns the packed buffer but accesses only its lane.
+        bytes: std::range::Range<usize>,
         pending: Option<PendingGatedWrite<B>>,
     },
     AttentionBlocks {
@@ -127,6 +131,19 @@ impl<B: Backend> ResidualConnection<B> {
             _ => return Err(ResidualNewError::MismatchedConnectionConfig),
         };
         Ok(Self(inner))
+    }
+
+    pub(super) fn read_gated_input(
+        &self,
+        stream: &mut ResidualStream<B>,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Option<B::ScratchBuffer>, ResidualEncodeError<B>> {
+        let ResidualConnectionInner::Gated(connection) = &self.0 else {
+            return Ok(None);
+        };
+        let (mixed, _) = connection.read_input(stream, row_count, command_buffer)?;
+        Ok(Some(mixed))
     }
 
     pub fn encode<E: From<ResidualEncodeError<B>>>(
@@ -276,10 +293,11 @@ impl<B: Backend> ResidualHead<B> {
                 ResidualHeadInner::Gated(head),
                 ResidualStream::Gated {
                     mut stream,
+                    bytes,
                     mut pending,
                 },
             ) => {
-                head.flush_write(&mut stream, &mut pending, rows, command_buffer);
+                head.flush_write((&mut stream).subrange_mut(bytes), &mut pending, rows, command_buffer);
                 stream
             },
             _ => unreachable!("decode batching requires additive or gated residuals"),
@@ -293,6 +311,7 @@ impl<B: Backend> ResidualHead<B> {
         match self.0 {
             ResidualHeadInner::Additive => ResidualStream::Single(stream),
             ResidualHeadInner::Gated(_) => ResidualStream::Gated {
+                bytes: (0..stream.size()).into(),
                 stream,
                 pending: None,
             },

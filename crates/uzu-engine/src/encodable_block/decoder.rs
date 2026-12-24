@@ -59,6 +59,12 @@ pub struct DecoderPass<B: Backend> {
     per_layer_inputs: Option<B::ScratchBuffer>,
 }
 
+impl<B: Backend> DecoderPass<B> {
+    pub(crate) fn skip_hidden_features(&mut self) {
+        self.transformer.capture_hidden = false;
+    }
+}
+
 impl<B: Backend> Decoder<B> {
     pub(crate) fn embedding(&self) -> &Embedding<B> {
         &self.embedding
@@ -236,6 +242,24 @@ impl<B: Backend> Decoder<B> {
             transformer,
             per_layer_inputs,
         })
+    }
+
+    #[cfg(backend = "metal")]
+    pub(crate) fn encode_prefill_half(
+        &self,
+        mut pass: DecoderPass<B>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<DecoderPass<B>, DecoderError<B>> {
+        pass.transformer = self.transformer.encode_prefill_half(
+            pass.transformer,
+            pass.per_layer_inputs.as_ref(),
+            batch_dim,
+            state,
+            command_buffer,
+        )?;
+        Ok(pass)
     }
 
     pub fn finish(

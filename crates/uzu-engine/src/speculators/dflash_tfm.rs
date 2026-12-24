@@ -351,6 +351,15 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         self.draft.empty_state(context_capacity, &self.context)
     }
 
+    pub(crate) fn skips_prefill_rows(
+        &self,
+        state: &DraftState<B>,
+        rows: u32,
+        end: u32,
+    ) -> bool {
+        self.draft.skips_prefill_rows(state.context_length() + rows, end)
+    }
+
     pub fn encode_accept(
         &self,
         state: &mut DraftState<B>,

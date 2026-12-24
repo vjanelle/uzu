@@ -13,7 +13,7 @@ use crate::{
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
                 MoePrepareInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
-                MoeSelectTreeSetMetalKernel,
+                MoeSelectTreeSetMetalKernel, MoeSharedOutputMetalKernel,
                 moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -84,6 +84,7 @@ pub(super) struct MoeStaged {
     direct: Option<Projections>,
     grouped: Projections,
     finish: MoeOutputMetalKernel,
+    shared_output: Option<MoeSharedOutputMetalKernel>,
 }
 
 impl MoeStaged {
@@ -114,6 +115,8 @@ impl MoeStaged {
         } else {
             16
         };
+        let fuse_shared =
+            int8_mxu && format == MoeExpertFormat::MiraiM && shared == 1 && top_k > 0 && shape.mass_floor.is_none();
         let projections = |grouped| -> Result<Projections, MetalError> {
             Ok(Projections {
                 gate_up: MoeGateUpMetalKernel::new(
@@ -138,7 +141,16 @@ impl MoeStaged {
                     activation.up_soft_cap.unwrap_or_default(),
                 )?,
                 down: MoeDownMetalKernel::new(
-                    context, matmul, model, hidden, shared, active, format, int8_mxu, grouped,
+                    context,
+                    matmul,
+                    model,
+                    hidden,
+                    shared,
+                    active,
+                    format,
+                    int8_mxu,
+                    grouped,
+                    grouped && fuse_shared,
                 )?,
             })
         };
@@ -184,6 +196,9 @@ impl MoeStaged {
             direct: needs_direct.then(|| projections(false)).transpose()?,
             grouped: projections(true)?,
             finish: MoeOutputMetalKernel::new(context, model, format)?,
+            shared_output: fuse_shared
+                .then(|| MoeSharedOutputMetalKernel::new(context, matmul, model, hidden, active))
+                .transpose()?,
         })
     }
 
@@ -262,15 +277,17 @@ impl MoeStaged {
             );
         }
 
-        // Each active slot writes one row. MoeOutput reduces the rows in slot order.
-        let mut accum = cb.allocate_scratch_for_shape(&[batch, active, shape.model_dim], DataType::F32)?;
+        // In grouped Mirai-M prefill, slot zero stays in threadgroup memory.
+        let shared_output = self.shared_output.as_ref().filter(|_| grouped);
+        let accum_rows = active - u32::from(shared_output.is_some());
+        let mut accum = cb.allocate_scratch_for_shape(&[batch, accum_rows, shape.model_dim], DataType::F32)?;
         // Tree routing can select fewer experts than the number of slots in the ordered sum.
         if use_tree_set {
             cb.encode_fill(&mut accum, 0);
         }
 
         let (mut prepared, mut input_scales, mut hidden_scales);
-        let (input, input_scales, hidden_scales) = if let Some(prepare) = &self.prepare_in {
+        let (input, input_scales, mut hidden_scales) = if let Some(prepare) = &self.prepare_in {
             let group_size = if shape.expert_format == MoeExpertFormat::MiraiS {
                 128
             } else {
@@ -311,7 +328,7 @@ impl MoeStaged {
                 Some(&chunks),
                 &mut sync,
                 &mut intermediates.hidden_output,
-                hidden_scales,
+                hidden_scales.as_deref_mut(),
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
@@ -327,14 +344,27 @@ impl MoeStaged {
                 None,
                 &mut sync,
                 &mut intermediates.hidden_output,
-                hidden_scales,
+                hidden_scales.as_deref_mut(),
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
                 cb,
             );
         }
-        self.finish.encode(&accum, weights, output, batch, active, cb);
+        if let Some(finish) = shared_output {
+            finish.encode(
+                &intermediates.hidden_output,
+                weights,
+                hidden_scales.as_deref().unwrap(),
+                &intermediates.expert_scores,
+                &accum,
+                output,
+                batch,
+                cb,
+            );
+        } else {
+            self.finish.encode(&accum, weights, output, batch, active, cb);
+        }
         Ok(())
     }
 }

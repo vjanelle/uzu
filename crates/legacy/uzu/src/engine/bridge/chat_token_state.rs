@@ -52,29 +52,19 @@ impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {
         reserve: &mut dyn FnMut(usize) -> bool,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<Option<Vec<u8>>> {
-        use uzu_engine::engine::language_model::stream::{LanguageModelInput, LanguageModelStream};
+        use uzu_engine::engine::language_model::stream::LanguageModelStream;
 
         let state = self.value.get_mut();
         // The real reply installs its own seed and sampling policy. No session
         // seed, sampled token or chat metadata belongs in a shared checkpoint.
         state.set_sampling_seed(0);
         let model = &self.model;
-        tokio::runtime::Handle::current().block_on(async {
-            let Some(mut stream) = LanguageModelStream::new_scheduled(
-                model,
-                &[LanguageModelInput::Tokens(tokens)],
-                state,
-                model.default_stream_options(),
-                cancelled,
-            )
-            .await
+        if !tokio::runtime::Handle::current()
+            .block_on(LanguageModelStream::prefill_checkpoint(model, tokens, state, cancelled))
             .map_err(|_| io::ErrorKind::InvalidData)?
-            else {
-                return Err(io::ErrorKind::ConnectionAborted);
-            };
-            // Closing before generate drains prefill and discards the first prediction.
-            stream.close().await.map_err(|_| io::ErrorKind::InvalidData)
-        })?;
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         let length = usize::try_from(model.snapshot_len(state)?).map_err(|_| io::ErrorKind::InvalidData)?;
         if cancelled() || !reserve(length) {
             return Ok(None);

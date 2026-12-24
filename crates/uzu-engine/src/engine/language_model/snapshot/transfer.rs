@@ -11,7 +11,7 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
-const STAGING: usize = 8 * 1024 * 1024;
+pub(super) const STAGING: usize = 8 * 1024 * 1024;
 
 pub(crate) fn transfer_error<E>(_: E) -> io::Error {
     io::Error::other("Model snapshot transfer failed")
@@ -25,6 +25,36 @@ fn shared<B: Backend>(buffer: &mut B::GlobalGpuBuffer) -> io::Result<&mut [u8]> 
 }
 
 impl<B: Backend> Snapshot<'_, B> {
+    // Interleave section headers with GPU payloads in wire order. No commands
+    // have been submitted while the CPU writes these disjoint staging bytes.
+    pub(super) fn export_metadata(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.used + bytes.len() > STAGING {
+            self.flush_transfers()?;
+        }
+        if self.encoder.is_some() {
+            let end = self.used + bytes.len();
+            shared::<B>(self.staging.as_mut().ok_or_else(invalid)?)?[self.used..end].copy_from_slice(bytes);
+            self.used = end;
+        } else if let Stream::Export(out) = &mut self.stream {
+            out.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_transfers(&mut self) -> io::Result<()> {
+        if let Some(encoder) = self.encoder.take() {
+            block_on(encoder.end_encoding().submit().wait_until_completed()).map_err(transfer_error)?;
+            if let Stream::Export(out) = &mut self.stream {
+                out.write_all(&shared::<B>(self.staging.as_mut().ok_or_else(invalid)?)?[..self.used])?;
+            }
+            self.used = 0;
+        }
+        Ok(())
+    }
+
     pub(crate) fn full(
         &mut self,
         tag: &[u8; 4],
@@ -72,21 +102,29 @@ impl<B: Backend> Snapshot<'_, B> {
         if self.staging.is_none() {
             self.staging = Some(self.context.create_buffer_gpu(STAGING).map_err(transfer_error)?);
         }
-        let staging = self.staging.as_mut().ok_or_else(invalid)?;
+        // All buffers belong to the session for the entire traversal. Batch
+        // small fields together, keeping only one bounded staging allocation.
         let mut spans = ranges.iter().cloned();
         let mut next = spans.next();
         while size != 0 {
-            let chunk = size.min(STAGING);
-            if let Stream::Import(input) = &mut self.stream {
-                input.read_exact(&mut shared::<B>(staging)?[..chunk])?;
+            if self.used == STAGING {
+                self.flush_transfers()?;
             }
-            let mut encoder = self.context.create_command_buffer(None, None).map_err(transfer_error)?;
-            let mut offset = 0;
-            while offset < chunk {
+            if self.encoder.is_none() {
+                self.encoder = Some(self.context.create_command_buffer(None, None).map_err(transfer_error)?);
+            }
+            let encoder = self.encoder.as_mut().ok_or_else(invalid)?;
+            let staging = self.staging.as_mut().ok_or_else(invalid)?;
+            let chunk = size.min(STAGING - self.used);
+            let end = self.used + chunk;
+            if let Stream::Import(input) = &mut self.stream {
+                input.read_exact(&mut shared::<B>(staging)?[self.used..end])?;
+            }
+            while self.used < end {
                 let span = next.as_mut().ok_or_else(invalid)?;
-                let len = span.len().min(chunk - offset);
+                let len = span.len().min(end - self.used);
                 let device = span.start..span.start + len;
-                let host = offset..offset + len;
+                let host = self.used..self.used + len;
                 if len != 0 {
                     match &mut buffer {
                         MaybeMut::Const(src) => {
@@ -97,15 +135,11 @@ impl<B: Backend> Snapshot<'_, B> {
                         },
                     }
                 }
-                offset += len;
+                self.used += len;
                 span.start += len;
                 if span.start == span.end {
                     next = spans.next();
                 }
-            }
-            block_on(encoder.end_encoding().submit().wait_until_completed()).map_err(transfer_error)?;
-            if let Stream::Export(out) = &mut self.stream {
-                out.write_all(&shared::<B>(staging)?[..chunk])?;
             }
             size -= chunk;
         }

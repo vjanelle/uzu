@@ -290,7 +290,7 @@ fn scheduled_streams_share_passes_and_stop_prefill() {
         ))
         .unwrap()
         .is_none();
-    assert!(stopped && (1..=512).contains(&state.tokens().len()));
+    assert!(stopped && (1..=1024).contains(&state.tokens().len()));
 
     let start = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {

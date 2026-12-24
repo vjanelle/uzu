@@ -45,7 +45,6 @@ pub(super) async fn review(
     system: &ChatMessage,
     state: String,
 ) -> Result<Authorization, &'static str> {
-    session.reset().await.map_err(|_| "chat_reset")?;
     // Escape Qwen's chat delimiters without changing the values in the JSON record.
     let user = ChatMessage::user().with_text(state.replace('<', "\\u003c"));
     let config = ChatReplyConfig::default()

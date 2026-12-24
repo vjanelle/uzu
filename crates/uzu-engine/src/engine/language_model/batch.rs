@@ -108,6 +108,8 @@ pub(super) struct DecodeBatcher<B: Backend> {
     #[cfg(backend = "metal")]
     decoding: AtomicUsize,
     #[cfg(backend = "metal")]
+    prefilling: AtomicUsize,
+    #[cfg(backend = "metal")]
     prefill: async_lock::Mutex<()>,
     ready: Mutex<Vec<Lane<B>>>,
     changed: Condvar,
@@ -139,6 +141,8 @@ impl<B: Backend> DecodeBatcher<B> {
             #[cfg(backend = "metal")]
             decoding: AtomicUsize::new(0),
             #[cfg(backend = "metal")]
+            prefilling: AtomicUsize::new(0),
+            #[cfg(backend = "metal")]
             prefill: async_lock::Mutex::new(()),
             ready: Mutex::new(Vec::new()),
             changed: Condvar::new(),
@@ -157,11 +161,26 @@ impl<B: Backend> DecodeBatcher<B> {
         Registration::new(&self.decoding)
     }
 
+    #[cfg(backend = "metal")]
+    pub fn prefill_pass(&self) -> Registration<'_> {
+        Registration::new(&self.prefilling)
+    }
+
+    #[cfg(backend = "metal")]
+    fn is_decoding(&self) -> bool {
+        self.decoding.load(Ordering::Relaxed) != 0
+    }
+
+    #[cfg(backend = "metal")]
+    pub fn can_pipeline_prefill(&self) -> bool {
+        self.prefilling.load(Ordering::Relaxed) == 1 && self.active.load(Ordering::Relaxed) == 0 && !self.is_decoding()
+    }
+
     // When a decoder is active, let only one long prompt submit a chunk.
     // Decoders never take this lock, including when they form a batch.
     #[cfg(backend = "metal")]
     pub async fn prefill_turn(&self) -> Option<async_lock::MutexGuard<'_, ()>> {
-        if self.decoding.load(Ordering::Relaxed) == 0 {
+        if !self.is_decoding() {
             return None;
         }
         Some(self.prefill.lock().await)
@@ -173,9 +192,17 @@ impl<B: Backend> DecodeBatcher<B> {
         _turn: async_lock::MutexGuard<'_, ()>,
         elapsed: Duration,
     ) {
+        self.pause_for_decode(elapsed).await;
+    }
+
+    #[cfg(backend = "metal")]
+    pub async fn pause_for_decode(
+        &self,
+        elapsed: Duration,
+    ) {
         // Give decode at most one chunk's worth of time. Bound the delay
         // even if a decoder stalls or another request slows the GPU.
-        if self.decoding.load(Ordering::Relaxed) > 0 {
+        if self.is_decoding() {
             futures_timer::Delay::new(elapsed.min(Duration::from_millis(64))).await;
         }
     }

@@ -25,7 +25,7 @@ pub struct TokenStreamMetrics {
     pub num_tokens_returned: usize,
 }
 
-/// Scheduled text prefill and shared checkpoints use the same block size.
+/// Keep shared tool and instruction frames aligned with checkpoint blocks.
 pub const PREFILL_BLOCK: usize = 512;
 
 pub struct StreamConfig {

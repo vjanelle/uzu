@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, Kernels, kernel::GatedResidualWriteKernel},
+    backends::common::{Backend, Buffer, BufferRef, Kernels, kernel::GatedResidualWriteKernel},
     config::{residual::AnyResidualConfig, stream_op::AnyStreamOpConfig},
     data_type::DataType,
     encodable_block::{
@@ -218,11 +218,13 @@ impl<B: Backend> StreamOp<B> {
                 };
                 let ResidualStream::Gated {
                     mut stream,
+                    bytes,
                     pending,
                 } = stream
                 else {
                     unreachable!();
                 };
+                assert_eq!(bytes, (0..stream.size()).into());
                 if let Some(PendingGatedWrite {
                     write_gates,
                     update,
@@ -232,6 +234,7 @@ impl<B: Backend> StreamOp<B> {
                 }
                 let out = op.encode(stream, batch_dim, state, command_buffer)?;
                 Ok(ResidualStream::Gated {
+                    bytes: (0..out.size()).into(),
                     stream: out,
                     pending: None,
                 })

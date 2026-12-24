@@ -53,9 +53,25 @@ pub(crate) struct Snapshot<'a, B: Backend> {
     length: u64,
     context: &'a B::Context,
     staging: Option<B::GlobalGpuBuffer>,
+    encoder: Option<B::Encoder>,
+    used: usize,
 }
 
-impl<B: Backend> Snapshot<'_, B> {
+impl<'a, B: Backend> Snapshot<'a, B> {
+    fn new(
+        context: &'a B::Context,
+        stream: Stream<'a>,
+    ) -> Self {
+        Self {
+            stream,
+            length: 0,
+            context,
+            staging: None,
+            encoder: None,
+            used: 0,
+        }
+    }
+
     fn count(
         &mut self,
         amount: usize,
@@ -71,7 +87,7 @@ impl<B: Backend> Snapshot<'_, B> {
         self.count(N)?;
         match &mut self.stream {
             Stream::Size => (),
-            Stream::Export(out) => out.write_all(&bytes)?,
+            Stream::Export(_) => self.export_metadata(&bytes)?,
             Stream::Import(input) => input.read_exact(&mut bytes)?,
         }
         Ok(bytes)
@@ -132,6 +148,7 @@ impl<B: Backend> Snapshot<'_, B> {
             MaybeMut::Const(s) => MaybeMut::Const(s.speculator_state.as_ref().ok_or_else(invalid)?),
         };
         DraftState::snapshot(draft, self, count, capacity)?;
+        self.flush_transfers()?;
         self.section(b"DONE", &[self.length])?;
         if let Stream::Import(input) = &mut self.stream {
             check(input.read(&mut [0])? == 0)?;
@@ -151,7 +168,7 @@ impl<B: Backend> LanguageModel<B> {
         serde_json::to_vec(&(
             "UZUM-1",
             // Older checkpoints contain unordered MoE sums and different prefill batches.
-            "ordered-moe-1",
+            "ordered-moe-2",
             shoji::traits::backend::chat_token::PREFILL_BLOCK,
             B::NAME,
             context.device_name()?,
@@ -165,12 +182,7 @@ impl<B: Backend> LanguageModel<B> {
         &'a self,
         stream: Stream<'a>,
     ) -> Snapshot<'a, B> {
-        Snapshot {
-            stream,
-            length: 0,
-            context: &self.engine.context,
-            staging: None,
-        }
+        Snapshot::new(self.engine.context.as_ref(), stream)
     }
 
     /// Exact encoded size. Rejects a session with pending accepts without issuing GPU work.

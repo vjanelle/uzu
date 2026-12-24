@@ -69,17 +69,17 @@ impl HanashiEncodingImpl {
         }
 
         // Build the candidate separately: parsing/validation errors must not damage the
-        // encoding that still describes the live backend. Replay the exact cached tokens.
+        // encoding that still describes the live backend. Qwen4 starts a new
+        // root frame after the verified close, including after tool results.
         let mut candidate = self.continuation_candidate(messages)?;
-        if has_preamble {
+        if !has_preamble {
+            candidate.validator.validate_next(&ChatRole::Assistant {})?;
+            candidate.state.messages.push(ChatMessage::assistant());
+        } else if !self.qwen4 {
             for token in &self.state.tokens {
                 candidate.push_token_to_parser(token, true)?;
             }
-        } else {
-            candidate.validator.validate_next(&ChatRole::Assistant {})?;
-            candidate.state.messages.push(ChatMessage::assistant());
         }
-        candidate.state.tokens = self.state.tokens.clone();
         candidate.tokenizer_decode_ids = self.tokenizer_decode_ids.clone();
         candidate.tokenizer_decode_prefix = self.tokenizer_decode_prefix.clone();
         candidate.tokenizer_decode_prefix_index = self.tokenizer_decode_prefix_index;
@@ -90,8 +90,15 @@ impl HanashiEncodingImpl {
             }
             candidate.state.tokens.push(token);
         }
+        if self.qwen4 {
+            candidate.start_reply()?;
+        }
+        candidate.set_tool_context();
         candidate.parser.flush_extraction();
         candidate.update_messages_from_parser_state()?;
+        // Commit only after all fallible work. Preserve the exact sampled IDs.
+        self.state.tokens.append(&mut candidate.state.tokens);
+        candidate.state.tokens = std::mem::take(&mut self.state.tokens);
         *self = candidate;
 
         Ok(Some(suffix_ids))
@@ -113,6 +120,7 @@ impl HanashiEncodingImpl {
             candidate.push_token_to_parser(&token, true)?;
             candidate.state.tokens.push(token);
         }
+        candidate.set_tool_context();
         candidate.parser.flush_extraction();
         candidate.update_messages_from_parser_state()?;
         if !candidate.has_completed_boundary() || candidate.state.messages.len() != messages.len() {
@@ -184,23 +192,19 @@ impl HanashiEncodingImpl {
         for message in &messages {
             candidate.validator.validate_next(&message.role)?;
         }
-        if messages
-            .iter()
-            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })))
-        {
-            candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
-        }
         candidate.state.messages = messages;
         Ok(candidate)
     }
 
     fn empty_copy(&self) -> Result<Self, Error> {
-        Self::new(
+        let mut copy = Self::new(
             HanashiConfig::Custom {
                 config: self.config.clone(),
             },
             self.tokenizer.clone(),
-        )
+        )?;
+        copy.qwen4 = self.qwen4;
+        Ok(copy)
     }
 
     /// Locate the canonical counterpart of the sampled message's closing marker.

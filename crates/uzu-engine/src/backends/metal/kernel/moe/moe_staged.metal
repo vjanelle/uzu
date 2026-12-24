@@ -1026,6 +1026,7 @@ KERNEL(MoeDown)(
     const uzu::moe::MoeExpertFormat format SPECIALIZE,
     const bool int8_mxu SPECIALIZE,
     const bool grouped SPECIALIZE,
+    const bool fuse_shared SPECIALIZE,
     const uint workers AUTOSPECIALIZE(MATMUL.staged_down_workers(format, grouped, context.gpu_core_count)),
     const constant uint& batch_dim,
     threadgroup float* projection THREADGROUP(MATMUL.staged_down_tgm_floats(format, grouped)),
@@ -1037,9 +1038,10 @@ KERNEL(MoeDown)(
   constexpr uint CHUNK = MXU ? 32u : 16u;
   auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
+  const uint scheduled_shared = fuse_shared ? 0u : num_shared;
   uint total_chunks =
       grouped
-          ? (num_shared * div_ceil(batch_dim, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed))
+          ? (scheduled_shared * div_ceil(batch_dim, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed))
           : (batch_dim * num_active);
   const bool tg_work = format == MoeExpertFormat::MiraiS;
   const uint block_rows = tg_work ? 128u : (int8_mxu ? 32u : 16u);
@@ -1073,7 +1075,7 @@ KERNEL(MoeDown)(
         if (tg_work && !first)
           threadgroup_barrier(mem_flags::mem_threadgroup);
         WorkChunk w =
-            decode_staged_chunk(b, n_blocks, routes, chunks, num_shared, num_active, batch_dim, CHUNK, grouped);
+            decode_staged_chunk(b, n_blocks, routes, chunks, scheduled_shared, num_active, batch_dim, CHUNK, grouped);
         uint row = w.block_idx * block_rows;
 
         if (format == MoeExpertFormat::MiraiS) {
@@ -1113,8 +1115,10 @@ KERNEL(MoeDown)(
                 uint2 p = w.token_slot(routes, i);
                 uint h_row = hidden_row(p);
                 float sc = expert_scores[h_row];
-                store_accum<4u>(accum, h_row, model_dim, row + col, v0 * sc);
-                store_accum<4u>(accum, h_row, model_dim, row + 16u + col, v1 * sc);
+                // Slot zero is evaluated directly in the output kernel.
+                uint dst = fuse_shared ? p.x * (num_active - 1u) + p.y - 1u : h_row;
+                store_accum<4u>(accum, dst, model_dim, row + col, v0 * sc);
+                store_accum<4u>(accum, dst, model_dim, row + 16u + col, v1 * sc);
               };
               if (w.chunk_m > 16u) {
                 project_nax_int8_32x32_l1<2, FUSED_FP>(
@@ -1183,4 +1187,55 @@ KERNEL(MoeOutput)(
   for (uint r = 0; r < rows_per_token; ++r)
     sum += accum[(size_t(token) * rows_per_token + r) * model_dim + col];
   output[i] = down_output(sum, format, weights.down_output_signs, col, col % 32);
+}
+
+// One SIMD group owns a 32-token by 32-column tile. Keep the shared
+// projection local, then sum routed slots in exactly the MoeOutput order.
+template <uzu::matmul::MetalMatmul MATMUL>
+VARIANTS(MATMUL, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
+KERNEL(MoeSharedOutput)(
+    const device uint4* hidden,
+    const constant uzu::moe::MoeWeights& weights,
+    const device float2* hidden_scales,
+    const device float* expert_scores,
+    const device float* accum,
+    device bfloat* output,
+    const uint model_dim SPECIALIZE,
+    const uint hidden_dim SPECIALIZE,
+    const uint num_active SPECIALIZE,
+    const constant uint& batch_dim,
+    uint lane THREADS(METAL_SIMD_SIZE),
+    threadgroup float* shared_tile THREADGROUP(1024),
+    uint block GROUPS(model_dim / 32),
+    uint tile GROUPS(batch_dim.div_ceil(32))
+) {
+  constexpr bool FUSED_FP = MATMUL == MetalMatmul::Mxu8x16x16;
+  const uint base = tile * 32u;
+  const uint row = block * 32u;
+  const uint count = min(32u, batch_dim - base);
+  WorkChunk w{0u, block, base << 8u, count, false};
+  ExpertSlice mat = expert_projection<false>(weights, 0u, 1u, hidden_dim, model_dim, MoeExpertFormat::MiraiM);
+  auto store = [&](uint i, uint col, float4 v0, float4 v1) {
+    float sc = expert_scores[(base + i) * num_active];
+    *reinterpret_cast<threadgroup float4*>(shared_tile + i * 32u + col) = v0 * sc;
+    *reinterpret_cast<threadgroup float4*>(shared_tile + i * 32u + 16u + col) = v1 * sc;
+  };
+  auto hidden_row = [&](uint2 p) { return p.x * num_active; };
+  if (count > 16u)
+    project_nax_int8_32x32_l1<2, FUSED_FP>(
+        batch_dim, w, nullptr, mat, hidden, hidden_scales, row, lane, hidden_row, store
+    );
+  else
+    project_nax_int8_32x32_l1<1, FUSED_FP>(
+        batch_dim, w, nullptr, mat, hidden, hidden_scales, row, lane, hidden_row, store
+    );
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const uint col = row + lane;
+  for (uint i = 0; i < count; ++i) {
+    const uint token = base + i;
+    float sum = shared_tile[i * 32u + lane];
+    for (uint r = 0; r < num_active - 1u; ++r)
+      sum += accum[(size_t(token) * (num_active - 1u) + r) * model_dim + col];
+    output[token * model_dim + col] = down_output(sum, MoeExpertFormat::MiraiM, weights.down_output_signs, col, lane);
+  }
 }

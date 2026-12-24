@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -23,7 +23,10 @@ use crate::{
             InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
             OutputRows, OutputStack,
         },
-        mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
+        mixer::{
+            Mixer, MixerEncodeError, MixerNewError, MixerState,
+            attention::{Attention, AttentionState},
+        },
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
@@ -645,6 +648,33 @@ impl<B: Backend> TransformerLayer<B> {
         }
 
         Ok(stream)
+    }
+
+    /// An unused final residual can be dropped only when the sparse attention
+    /// caches are the only persistent state in this layer.
+    pub(super) fn try_encode_cache_only(
+        &self,
+        stream: &mut ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut LayerState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<bool, TransformerLayerError<B>> {
+        let mixer = &self.mixer_sublayer;
+        if self.prologue.is_empty()
+            && self.epilogue.is_empty()
+            && mixer.conv.is_none()
+            && mixer.pre_norm.is_none()
+            && mixer.output_conv.is_none()
+            && self.mlp_sublayer.output_conv.is_none()
+            && let Some(attention) = (self.mixer.as_ref() as &dyn Any).downcast_ref::<Attention<B>>()
+            && let Some(state) = (state.mixer.as_mut() as &mut dyn Any).downcast_mut::<AttentionState<B>>()
+            && state.indexer.is_some()
+            && let Some(hidden) = mixer.connection.read_gated_input(stream, batch_dim.size(), command_buffer)?
+        {
+            attention.encode_sparse_cache(hidden, batch_dim, state, command_buffer).map_err(MixerEncodeError::from)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn supports_decode_batch(&self) -> bool {

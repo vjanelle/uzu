@@ -297,6 +297,7 @@ pub struct TransformerEncodeOutput<B: Backend> {
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
     stream: ResidualStream<B>,
+    pub(super) capture_hidden: bool,
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
     next_step: usize,
@@ -640,6 +641,7 @@ impl<B: Backend> Transformer<B> {
 
         Ok(TransformerPass {
             stream,
+            capture_hidden: true,
             hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
             output_range,
             next_step: 0,
@@ -667,6 +669,21 @@ impl<B: Backend> Transformer<B> {
         self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
+    // Preserve the token batch when sharing the GPU. Splitting token rows
+    // can change expert routing, even for greedy generation.
+    #[cfg(backend = "metal")]
+    pub(super) fn encode_prefill_half(
+        &self,
+        pass: TransformerPass<B>,
+        per_layer_inputs: Option<impl BufferRef<B>>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
+        let until = self.schedule.cache_steps.len() / 2;
+        self.encode_steps(pass, until, per_layer_inputs, batch_dim, Some(state), command_buffer)
+    }
+
     fn encode_steps(
         &self,
         pass: TransformerPass<B>,
@@ -678,6 +695,7 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             mut stream,
+            capture_hidden,
             mut hidden_features,
             output_range,
             next_step,
@@ -706,6 +724,24 @@ impl<B: Backend> Transformer<B> {
                     .map_err(TransformerEncodeError::Backend)?,
             }
 
+            let layer = &self.layers[step.layer.0 as usize];
+            if !capture_hidden
+                && output_range.is_none()
+                && step_index + 1 == cache_step_count
+                && self.schedule.readout_steps.is_empty()
+                && batch_dim.is_flat()
+                && let StepState::Owned(id) = step.state
+                && let Some(state) = state.as_deref_mut()
+                && layer.try_encode_cache_only(
+                    &mut stream,
+                    batch_dim,
+                    &mut state.states[id.0 as usize],
+                    command_buffer,
+                )?
+            {
+                continue;
+            }
+
             let layer_state = state.as_deref_mut().map(|state| {
                 let step_state = match step.state {
                     StepState::Owned(state_id) => MaybeMut::Mut(&mut state.states[state_id.0 as usize]),
@@ -714,10 +750,9 @@ impl<B: Backend> Transformer<B> {
                 (step_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
             });
 
-            let layer = &self.layers[step.layer.0 as usize];
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
-            if step.captures_hidden {
+            if capture_hidden && step.captures_hidden {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
@@ -740,7 +775,7 @@ impl<B: Backend> Transformer<B> {
             let layer = &self.layers[step.layer.0 as usize];
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
-            if step.captures_hidden {
+            if capture_hidden && step.captures_hidden {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
@@ -751,6 +786,7 @@ impl<B: Backend> Transformer<B> {
 
         Ok(TransformerPass {
             stream,
+            capture_hidden,
             hidden_features,
             output_range,
             next_step: until,
@@ -801,21 +837,58 @@ impl<B: Backend> Transformer<B> {
 
         let packed_topology = BatchTopology::flat(rows);
         let mut mixed = Vec::with_capacity(lanes.len());
-        for step in &self.schedule.cache_steps[first..] {
+        let mut packed: Option<B::ScratchBuffer> = None;
+        let steps = &self.schedule.cache_steps[first..];
+        for (index, step) in steps.iter().enumerate() {
             let layer = self.layer(step.layer);
-            for (stream, (topology, state, _)) in streams.drain(..).zip(&mut lanes) {
+            let mut offset = 0;
+            let in_place = packed.is_some();
+            let mut separate = streams.drain(..);
+            for (topology, state, _) in &mut lanes {
+                // Gated mixers update their residual in place. Move ownership
+                // through the lanes and flush each write before the shared MLP.
+                let stream = if let Some(buffer) = packed.take() {
+                    let end = offset + buffer.size() / rows as usize * topology.size() as usize;
+                    let bytes = (offset..end).into();
+                    offset = end;
+                    ResidualStream::Gated {
+                        stream: buffer,
+                        bytes,
+                        pending: None,
+                    }
+                } else {
+                    separate.next().unwrap()
+                };
                 let mixer = match step.state {
                     StepState::Owned(id) => MaybeMut::Mut(state.states[id.0 as usize].mixer.as_mut()),
                     StepState::Shared(id) => MaybeMut::Const(state.states[id.0 as usize].mixer.as_ref()),
                 };
                 let stream = layer.encode_mixer(stream, topology, Some(mixer), None, command_buffer)?;
-                mixed.push(self.residual_head.batch_rows(stream, topology.size(), command_buffer));
+                let buffer = self.residual_head.batch_rows(stream, topology.size(), command_buffer);
+                if in_place {
+                    packed = Some(buffer);
+                } else {
+                    mixed.push(buffer);
+                }
             }
-            let packed = pack_rows::<B>(mixed.iter(), command_buffer).map_err(TransformerEncodeError::Backend)?;
+            drop(separate);
+            let input = match packed.take() {
+                Some(buffer) => {
+                    debug_assert_eq!(offset, buffer.size());
+                    buffer
+                },
+                None => pack_rows::<B>(mixed.iter(), command_buffer).map_err(TransformerEncodeError::Backend)?,
+            };
             mixed.clear();
             let output =
-                layer.encode_mlp(self.residual_head.batch_stream(packed), &packed_topology, None, command_buffer)?;
+                layer.encode_mlp(self.residual_head.batch_stream(input), &packed_topology, None, command_buffer)?;
+            let keep_packed =
+                matches!(output, ResidualStream::Gated { .. }) && !step.captures_hidden && index + 1 < steps.len();
             let output = self.residual_head.batch_rows(output, rows, command_buffer);
+            if keep_packed {
+                packed = Some(output);
+                continue;
+            }
             let parts =
                 split_rows::<B>(&output, rows, lanes.iter().map(|(topology, _, _)| topology.size()), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
@@ -838,6 +911,7 @@ impl<B: Backend> Transformer<B> {
                 let pass = TransformerPass {
                     stream,
                     hidden_features,
+                    capture_hidden: true,
                     next_step: self.schedule.cache_steps.len(),
                     output_range: Some((0..topology.size()).into()),
                 };
@@ -857,13 +931,21 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             stream,
+            capture_hidden,
             mut hidden_features,
             output_range,
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
-        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
-        let output = match (self.captures_output, output_range) {
+        debug_assert_eq!(
+            hidden_features.len(),
+            if capture_hidden {
+                self.schedule.hidden_capture_count as usize
+            } else {
+                0
+            }
+        );
+        let output = match (capture_hidden && self.captures_output, output_range) {
             (false, None) => None,
             (false, Some(output_range)) => Some(self.encode_output(stream, output_range, batch_dim, command_buffer)?),
             (true, output_range) => {

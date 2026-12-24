@@ -373,17 +373,18 @@ impl Session {
 
         let all_images: Vec<&[u8]> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
         let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
-        let cached = self.encoding.state().tokens.clone();
+        let cached_len = self.encoding.state().tokens.len();
         if cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
             self.cached_image_ids = image_hashes;
-            return Ok(cached.len());
+            return Ok(cached_len);
         }
 
+        // A rejected append leaves the encoding intact. Only the fallback needs the IDs.
+        let cached_ids: Vec<_> = self.encoding.state().tokens.iter().map(|token| u64::from(token.id)).collect();
         let rendered_ids = self.build_tokens_input(messages)?;
-        let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
         if cached_images_match && rendered_ids.starts_with(&cached_ids) {
             self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
             self.cached_image_ids = image_hashes;

@@ -164,12 +164,126 @@ impl<'a> Snapshot<'a, Metal> {
         context: &'a <Metal as crate::backends::common::Backend>::Context,
         out: &'a mut Vec<u8>,
     ) -> Self {
-        Self {
-            stream: Stream::Export(out),
-            length: 0,
-            context,
-            staging: None,
-        }
+        Self::new(context, Stream::Export(out))
+    }
+}
+
+#[uzu_test]
+fn snapshot_batches_fields_across_staging_boundary() {
+    use crate::{
+        backends::cpu::Cpu,
+        tests::helpers::{buffer_to_vec, create_buffer_with_data, create_context},
+        utils::maybe_mut::MaybeMut,
+    };
+
+    let context = create_context::<Cpu>();
+    let bytes = vec![0x5au8; super::transfer::STAGING + 5];
+    let payload = create_buffer_with_data::<Cpu, u8>(&context, &bytes);
+    let small = create_buffer_with_data::<Cpu, u8>(&context, &[10, 20, 30, 40, 50, 60]);
+    let spans = [0..2, 4..6];
+    let mut encoded = Vec::new();
+    {
+        let mut export = Snapshot::<Cpu>::new(&context, Stream::Export(&mut encoded));
+        export.ranges(b"TEST", MaybeMut::Const(&small), &spans).unwrap();
+        export.full(b"BODY", MaybeMut::Const(&payload)).unwrap();
+        export.ranges(b"TAIL", MaybeMut::Const(&small), &spans).unwrap();
+        export.flush_transfers().unwrap();
+    }
+    let mut expected = Vec::new();
+    for (tag, data) in [(b"TEST", &[10, 20, 50, 60][..]), (b"BODY", &bytes[..]), (b"TAIL", &[10, 20, 50, 60][..])] {
+        expected.extend_from_slice(tag);
+        expected.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        expected.extend_from_slice(data);
+    }
+    assert!(encoded == expected, "batched export changed the wire format");
+
+    let mut first = create_buffer_with_data::<Cpu, u8>(&context, &[0; 6]);
+    let mut last = create_buffer_with_data::<Cpu, u8>(&context, &[0; 6]);
+    let mut body = context.create_buffer_gpu(bytes.len()).unwrap();
+    let mut input = encoded.as_slice();
+    let mut import = Snapshot::<Cpu>::new(&context, Stream::Import(&mut input));
+    import.ranges(b"TEST", MaybeMut::Mut(&mut first), &spans).unwrap();
+    import.full(b"BODY", MaybeMut::Mut(&mut body)).unwrap();
+    import.ranges(b"TAIL", MaybeMut::Mut(&mut last), &spans).unwrap();
+    import.flush_transfers().unwrap();
+    drop(import);
+    assert!(input.is_empty());
+    assert!(buffer_to_vec::<Cpu, u8>(&context, &body) == bytes);
+    for buffer in [&first, &last] {
+        assert_eq!(buffer_to_vec::<Cpu, u8>(&context, buffer), [10, 20, 0, 0, 50, 60]);
+    }
+}
+
+#[uzu_test]
+#[ignore]
+fn scheduled_prefill_preserves_state_while_decode_is_active() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    assert!(model.decoder.has_ngram_embeddings() && model.speculator.is_some());
+    // Exercise both skipped and retained draft rows, plus a partial final block.
+    let prompt = (0..3075).map(|i| 100 + i % 71).collect::<Vec<u64>>();
+    let run = || {
+        let mut state = model.create_empty_state(Some(4096), 42).unwrap();
+        let ids = turn(&runtime, &model, &mut state, &prompt);
+        let mut bytes = Vec::new();
+        model.write_snapshot(&mut state, &mut bytes).unwrap();
+        (ids, bytes)
+    };
+    let (solo, reference) = run();
+    let _active = model.batcher.decode_pass();
+    let (concurrent, actual) = run();
+    assert_eq!(concurrent, solo);
+    assert!(actual == reference, "yielding to decode changed the accepted model state");
+}
+
+#[uzu_test]
+#[ignore]
+fn scheduled_checkpoint_matches_prompt_without_generation() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let mut full = model.create_empty_state(Some(6144), 42).unwrap();
+    let mut checkpoint = model.create_empty_state(Some(6144), 42).unwrap();
+    // Early blocks cross the sparse ranking threshold before the draft window starts.
+    let prompt = (0..5123).map(|i| 100 + i % 71).collect::<Vec<u64>>();
+    runtime.block_on(async {
+        let mut stream = LanguageModelStream::new_scheduled(
+            &model,
+            &prompt.chunks(512).map(LanguageModelInput::Tokens).collect::<Vec<_>>(),
+            &mut full,
+            model.default_stream_options(),
+            || false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        stream.close().await.unwrap();
+        assert!(LanguageModelStream::prefill_checkpoint(&model, &prompt, &mut checkpoint, &|| false).await.unwrap());
+    });
+    // Separate calls retain every draft tap and compute the full last layer.
+    // Compare the same target batches with and without the cache-only path.
+    let mut reference = model.create_empty_state(Some(6144), 42).unwrap();
+    for chunk in prompt.chunks(512) {
+        assert!(
+            runtime
+                .block_on(LanguageModelStream::prefill_checkpoint(&model, chunk, &mut reference, &|| false))
+                .unwrap()
+        );
+    }
+    assert_eq!(checkpoint.tokens(), prompt);
+    assert_eq!(model.snapshot_len(&checkpoint).unwrap(), model.snapshot_len(&full).unwrap());
+    let suffix = [223, 199, 167];
+    let expected = turn(&runtime, &model, &mut reference, &suffix);
+    assert_eq!(turn(&runtime, &model, &mut full, &suffix), expected);
+    assert_eq!(turn(&runtime, &model, &mut checkpoint, &suffix), expected);
+    let baseline = next_logits(&model, &mut reference);
+    let actual = next_logits(&model, &mut checkpoint);
+    assert_eq!(baseline.len(), actual.len());
+    for (row, (left, right)) in
+        baseline.chunks_exact(model.vocab_size).zip(actual.chunks_exact(model.vocab_size)).enumerate()
+    {
+        assert!(kl_divergence(left, right) < 0.005, "cache-only logits diverged at row {row}");
     }
 }
 
@@ -230,6 +344,8 @@ fn snapshot_excludes_padding_and_rejected_rows() {
                     let mut encoded = Vec::new();
                     let mut snapshot = Snapshot::test_export(&context, &mut encoded);
                     snapshot.ranges(b"TEST", MaybeMut::Const(buffer), &ranges).unwrap();
+                    snapshot.flush_transfers().unwrap();
+                    drop(snapshot);
                     let payload = &encoded[12..];
                     assert_eq!(payload.len(), (rows * heads * stride) as usize);
                     assert!(payload.iter().all(|&v| v == 0x11));

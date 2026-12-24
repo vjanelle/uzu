@@ -43,6 +43,8 @@ fn snapshot_excludes_sparse_draft_rows_and_unused_tail() {
         let mut encoded = Vec::new();
         let mut snapshot = Snapshot::test_export(&context, &mut encoded);
         IndexerCache::snapshot(MaybeMut::Const(&state), &mut snapshot, 4 + tail as u32).unwrap();
+        snapshot.flush_transfers().unwrap();
+        drop(snapshot);
         let mut payload = &encoded[4 + 6 * 8..];
         for (tag, size, marker) in
             [(b"ICOD", 128, 0x11), (b"ISCL", 2, 0x22), (b"ITAI", tail * 256, 0x33), (b"IROP", tail * 12, 0x44)]

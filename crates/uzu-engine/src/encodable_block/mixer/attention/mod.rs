@@ -388,6 +388,54 @@ impl<B: Backend> Attention<B> {
         })
     }
 
+    fn encode_indexer(
+        &self,
+        indexer: &Indexer<B>,
+        qkvg: &B::ScratchBuffer,
+        batch_dim: &BatchTopology<B>,
+        state: &mut AttentionState<B>,
+        rank_queries: bool,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, AttentionEncodeError<B>> {
+        let cache = state.cache();
+        let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
+        indexer
+            .encode(
+                state.indexer.as_mut().expect("missing indexer state"),
+                qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
+                self.projection_dim,
+                self.rope.as_ref().unwrap(),
+                batch_dim,
+                cache,
+                rank_queries,
+                command_buffer,
+            )
+            .map_err(AttentionEncodeError::Backend)
+    }
+
+    /// Keep both caches current. The caller accepts these rows with the other layers.
+    pub(crate) fn encode_sparse_cache(
+        &self,
+        hidden: B::ScratchBuffer,
+        batch_dim: &BatchTopology<B>,
+        state: &mut AttentionState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), AttentionEncodeError<B>> {
+        assert!(self.stacked.is_none() && self.num_kv_heads.is_some() && batch_dim.is_flat());
+        let qkvg = self.projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        self.encode_indexer(self.indexer.as_ref().unwrap(), &qkvg, batch_dim, state, false, command_buffer)?;
+        let key_offset = (self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes();
+        self.prepare_projected_kv(
+            (&qkvg).subrange(key_offset..),
+            self.projection_dim,
+            batch_dim,
+            None,
+            state,
+            command_buffer,
+        );
+        Ok(())
+    }
+
     fn attend(
         &self,
         hidden: SublayerInput<B>,
@@ -431,19 +479,7 @@ impl<B: Backend> Attention<B> {
                 let Projections::Fused(qkvg) = &projections else {
                     unreachable!("rejected in Self::from_parts")
                 };
-                let cache = state.cache();
-                let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
-                indexer
-                    .encode(
-                        state.indexer.as_mut().expect("missing indexer state"),
-                        qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
-                        self.projection_dim,
-                        self.rope.as_ref().unwrap(),
-                        batch_dim,
-                        cache,
-                        command_buffer,
-                    )
-                    .map_err(AttentionEncodeError::Backend)?
+                self.encode_indexer(indexer, qkvg, batch_dim, state, true, command_buffer)?
             } else {
                 None
             };
@@ -577,8 +613,21 @@ impl<B: Backend> Attention<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         assert!(self.stacked.is_none(), "projected key/values bypass the key/value convolutions");
-        let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
+        self.prepare_projected_kv(key_value, row_stride, &batch_dim, key_norm_scales, state, command_buffer);
+        state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)
+    }
+
+    fn prepare_projected_kv(
+        &self,
+        key_value: impl BufferRef<B>,
+        row_stride: u32,
+        batch_dim: &BatchTopology<B>,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
+        state: &mut AttentionState<B>,
+        command_buffer: &mut B::Encoder,
+    ) {
+        let cache = state.cache();
         let kv = &mut MaybeMut::Mut(&mut state.kv);
         self.prepare(
             &self.prepare_kv_only,
@@ -594,8 +643,6 @@ impl<B: Backend> Attention<B> {
             key_norm_scales.or(self.qkv_norm_scales[1].as_ref()),
             command_buffer,
         );
-        state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
-        Ok(())
     }
 
     fn prepare(
