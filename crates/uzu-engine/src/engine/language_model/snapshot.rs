@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     backends::common::Backend,
-    encodable_block::{dflash::DFlashState, transformer::TransformerState},
+    encodable_block::{draft::common::DraftState, transformer::TransformerState},
     utils::maybe_mut::MaybeMut,
 };
 
@@ -131,7 +131,7 @@ impl<B: Backend> Snapshot<'_, B> {
             MaybeMut::Mut(s) => MaybeMut::Mut(s.speculator_state.as_mut().ok_or_else(invalid)?),
             MaybeMut::Const(s) => MaybeMut::Const(s.speculator_state.as_ref().ok_or_else(invalid)?),
         };
-        DFlashState::snapshot(draft, self, count, capacity)?;
+        DraftState::snapshot(draft, self, count, capacity)?;
         self.section(b"DONE", &[self.length])?;
         if let Stream::Import(input) = &mut self.stream {
             check(input.read(&mut [0])? == 0)?;

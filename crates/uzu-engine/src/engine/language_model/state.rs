@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::Backend,
-    encodable_block::{dflash::DFlashState, sampling::PRng, transformer::TransformerState},
+    encodable_block::{draft::common::DraftState, sampling::PRng, transformer::TransformerState},
     engine::language_model::LanguageModel,
 };
 
@@ -22,7 +22,7 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) tokens: Vec<u64>,
     pub(super) prng: PRng,
     pub(super) transformer_state: TransformerState<B>,
-    pub(super) speculator_state: Option<DFlashState<B>>,
+    pub(super) speculator_state: Option<DraftState<B>>,
     pub(super) max_context_length: Option<u32>,
 }
 
@@ -30,7 +30,7 @@ impl<B: Backend> LanguageModelState<B> {
     pub fn cache_bytes(&self) -> usize {
         self.tokens.capacity() * size_of::<u64>()
             + self.transformer_state.cache_bytes()
-            + self.speculator_state.as_ref().map_or(0, DFlashState::cache_bytes)
+            + self.speculator_state.as_ref().map_or(0, DraftState::cache_bytes)
     }
 
     pub fn tokens(&self) -> &[u64] {

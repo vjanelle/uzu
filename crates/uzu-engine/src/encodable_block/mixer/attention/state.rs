@@ -8,6 +8,7 @@ use crate::{
     },
     encodable_block::{
         batch_topology::BatchTopology,
+        convolution::CausalConvState,
         mixer::{
             Mixer, MixerState,
             attention::{Attention, indexer::IndexerCache},
@@ -124,6 +125,7 @@ pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
+    pub conv: Option<[CausalConvState<B>; 2]>,
     kv_cache_update: <B::Kernels as Kernels<B>>::KVCacheUpdateKernel,
 }
 
@@ -180,6 +182,15 @@ impl<B: Backend> AttentionState<B> {
                 MaybeMut::Mut(s) => MaybeMut::Mut(s.indexer.as_mut().ok_or_else(invalid)?),
             };
             IndexerCache::snapshot(indexer, snapshot, count)?;
+        }
+        let tails = match field!(state, conv) {
+            MaybeMut::Const(Some([key, value])) => [MaybeMut::Const(key), MaybeMut::Const(value)],
+            MaybeMut::Mut(Some([key, value])) => [MaybeMut::Mut(key), MaybeMut::Mut(value)],
+            MaybeMut::Const(None) | MaybeMut::Mut(None) => return Ok(()),
+        };
+        snapshot.section(b"KVCN", &[])?;
+        for tail in tails {
+            CausalConvState::snapshot(tail, snapshot)?;
         }
         Ok(())
     }
@@ -246,6 +257,15 @@ impl<B: Backend> AttentionState<B> {
             false,
         )?;
 
+        let conv = attention
+            .stacked
+            .as_ref()
+            .map(|stacked| -> Result<_, B::Error> {
+                let [key_conv, value_conv] = &stacked.convs;
+                Ok([key_conv.create_state(context)?, value_conv.create_state(context)?])
+            })
+            .transpose()?;
+
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
                 Some(IndexerCache::new(
@@ -259,6 +279,7 @@ impl<B: Backend> AttentionState<B> {
             },
             cache,
             kv,
+            conv,
             kv_cache_update,
         })
     }
@@ -272,6 +293,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             + kv.k_scales.allocated_bytes()
             + kv.v_scales.allocated_bytes()
             + self.indexer.as_ref().map_or(0, IndexerCache::cache_bytes)
+            + self.conv.iter().flatten().map(CausalConvState::cache_bytes).sum::<usize>()
     }
 
     fn prepare(
@@ -332,6 +354,10 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 copies_per_group,
                 command_buffer,
             );
+        }
+
+        for tail in self.conv.iter_mut().flatten() {
+            tail.encode_accept(batch_dim, accepted_indices, command_buffer);
         }
 
         Ok(())

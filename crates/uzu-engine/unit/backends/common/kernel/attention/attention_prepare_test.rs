@@ -175,6 +175,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         DataType::BF16,
         DIM as u32,
         rope_kind,
+        rope.then_some(rope_dim),
         1,
         layout.backend_opaque_layout,
         true,
@@ -185,6 +186,15 @@ fn run_prepare<B: Backend, const DIM: usize>(
         pool_keys,
         4 * u32::from(pool_keys),
         has_trie,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     let nodes = create_buffer_with_data::<B, u32>(
@@ -194,6 +204,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
             trie_end: 0,
             height,
             parent: -1,
+            acceptance_probability: 1.0,
         })),
     );
     let block_token_rows = create_buffer_with_data::<B, i32>(&context, &[0, 0, 3, 3, 3, 3, 4, 4]);
@@ -226,17 +237,18 @@ fn run_prepare<B: Backend, const DIM: usize>(
             QKVNormParams::default()
         },
         query_heads,
-        rope.then_some(rope_dim),
         rope.then_some(1.0),
         rope.then_some(rope_offset),
         grid,
         33,
         (num_q_heads + 2) * DIM as u32 + ROW_PADDING as u32,
         SUFFIX as u32,
-        query_heads * SUFFIX as u32,
         pool_keys.then_some(PREFIX),
+        None,
         has_trie.then_some(&nodes),
         (pool_keys && grid.is_some()).then_some(&mut rope_coordinates),
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -331,6 +343,7 @@ fn run_rope_queries<B: Backend>(
         DataType::BF16,
         dim as u32,
         grid.map_or(RoPEKind::Sequential, |(kind, _)| kind),
+        Some(2 * inverse_frequencies.len() as u32),
         1,
         kv_layout::<B>(context, dim as u32, 1).backend_opaque_layout,
         false,
@@ -341,6 +354,15 @@ fn run_rope_queries<B: Backend>(
         false,
         0,
         false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     let qkvg = create_buffer_with_data::<B, bf16>(context, rows);
@@ -364,15 +386,16 @@ fn run_rope_queries<B: Backend>(
         None::<&mut B::GlobalGpuBuffer>,
         QKVNormParams::default(),
         1,
-        Some(2 * inverse_frequencies.len() as u32),
         Some(1.0),
         Some(position_offset),
         grid.map(|(_, params)| params),
         0,
         dim as u32,
         suffix as u32,
-        suffix as u32,
         None,
+        None,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         &mut command_buffer,
@@ -450,6 +473,8 @@ fn test_attention_prepare_mrope() {
         // Text tokens follow each other along all the axes
         let text: Vec<[u32; 3]> = (7..10).map(|position| [position; 3]).collect();
         check_mrope::<B>(64, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
+        // Partial RoPE: 64 of 128 channels rotate, the pair sits in the same lane
+        check_mrope::<B>(128, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
 
         // Vision encoder: the first half of the pairs rotates by the row, the second by the column
         let axes = [[1; 18], [2; 18]].concat();
