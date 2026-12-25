@@ -2,6 +2,8 @@
 
 A high-performance inference engine for AI models.
 
+See [Qwen4 improvements and benchmarks for this fork](docs/benchmarks/qwen4.md) for results on the M5 Max, including the comparison with upstream Uzu 0.7.16.
+
 [![Qwen4 35B A3B output speed, input speed and memory on Apple M5 Max](docs/images/benchmarks/qwen4-35b-a3b-m5-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m5-max)
 
 <details>
