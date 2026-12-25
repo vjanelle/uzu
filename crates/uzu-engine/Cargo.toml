@@ -85,6 +85,7 @@ tempfile = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, features = ["xxh3"], optional = true }
 
 [dependencies]
+blake3.workspace = true
 uzu-engine-macros.workspace = true
 bitflags.workspace = true
 derive_more = { workspace = true, features = ["debug"] }

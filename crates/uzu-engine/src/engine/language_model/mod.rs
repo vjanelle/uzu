@@ -22,6 +22,8 @@ pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde
 
 mod batch;
 pub mod grammar;
+mod lora;
+pub use lora::{LoRA, LoRALoadError};
 pub(crate) mod snapshot;
 pub mod state;
 pub mod stream;
@@ -38,6 +40,7 @@ pub struct LanguageModel<B: Backend> {
     tokenizer: Arc<Tokenizer>,
     vision_model: Option<VisionModel<B>>,
     vocab_size: usize,
+    lora_compatibility: Result<(), String>,
 }
 
 #[derive(Debug, Error)]
@@ -149,6 +152,7 @@ impl<B: Backend> Engine<B> {
             tokenizer,
             vision_model,
             vocab_size,
+            lora_compatibility: lora::check_model(&config.decoder_config),
         })
     }
 }

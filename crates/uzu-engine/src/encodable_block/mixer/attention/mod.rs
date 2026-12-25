@@ -40,6 +40,8 @@ use crate::{
 };
 
 mod indexer;
+mod lora;
+pub(crate) use lora::LoRALayer;
 mod stacked;
 mod state;
 
@@ -59,6 +61,7 @@ pub struct Attention<B: Backend> {
     data_type: DataType,
     has_gate: bool,
     projection_dim: u32,
+    input_rht_signs: Option<std::sync::Arc<B::GlobalGpuBuffer>>,
     gate_offset: u32,
     projection: Box<dyn Linear<B>>,
     qkv_norm_params: QKVNormParams,
@@ -191,7 +194,7 @@ impl<B: Backend> Attention<B> {
             ),
             None => None,
         };
-        let attention = Self::from_parts(
+        let mut attention = Self::from_parts(
             data_type,
             rope,
             config,
@@ -203,6 +206,7 @@ impl<B: Backend> Attention<B> {
             context,
         )
         .await?;
+        attention.input_rht_signs = in_projection_input_hadamard_factors.as_ref().map(|rht| rht.signs.clone());
         Ok((attention, in_projection_input_hadamard_factors))
     }
 
@@ -372,6 +376,7 @@ impl<B: Backend> Attention<B> {
             data_type,
             has_gate: config.has_gate,
             projection_dim,
+            input_rht_signs: None,
             gate_offset,
             projection,
             qkv_norm_params,
