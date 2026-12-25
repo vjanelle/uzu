@@ -62,6 +62,36 @@ static METAL_FUNC uint levels(const device uint* tile, uint step, uint coarse_bi
   return refine(state, phase, coarse_bits, fine_bits, fine_levels(tile + n_words, step, fine_bits));
 }
 
+struct Coarse6Pair {
+  static constant constexpr uint WORDS = 12u;
+  uint3 w;
+
+  template <typename LoadU1, typename LoadU2>
+  static METAL_FUNC uint2 load_raw(const device uint* tile, uint pair, LoadU1 load_u1, LoadU2) {
+    const uint base = (3u * pair) >> 1u;
+    return uint2(load_u1(tile + base), load_u1(tile + base + 1u));
+  }
+
+  static METAL_FUNC Coarse6Pair from_raw(uint2 r, uint pair, uint prev_lane) {
+    const bool odd = (pair & 1u) != 0u;
+    const uint middle = (r.x << 16u) | (r.y >> 16u);
+    const uint2 own = odd ? uint2(middle, r.y << 16u) : r;
+    return {uint3(simd_shuffle(odd ? r.y : middle, prev_lane), own)};
+  }
+
+  METAL_FUNC uint2 states(uint phase) const {
+    if (phase == 3u)
+      return uint2(w.y, (w.y << 24u) | (w.z >> 8u)) >> 8u;
+    const uint2 shift = uint2(14u, 6u) + 6u * phase;
+    return ((w.xy << shift) | (w.yz >> (32u - shift))) >> 8u;
+  }
+
+  METAL_FUNC uint2 decode_phase(uint phase) const {
+    const uint2 st = states(phase);
+    return uint2(coarse_hash(st.x, phase), coarse_hash(st.y, phase));
+  }
+};
+
 // Fast 3-word register window for coarse_bits == 8, fine_bits == 0 (2.0 bpw, 16 uints = 64B/tile).
 // Each of the 8 pair lanes loads 2 non-overlapping uints and shuffles prev from (pair-1)&7.
 struct Coarse8Pair {
@@ -165,80 +195,10 @@ struct Coarse12Pair {
 };
 
 // Fast non-overlapping register window for coarse_bits == 6, fine_bits == 2 (3.5 bpw, 28 uints = 112B/tile).
-// Even pairs load 2 coarse uints, odd pairs load 1 coarse uint (12 total), plus 2 fine uints each (16 total).
+// Each of the 8 pair lanes loads 2 coarse uints + 2 fine uints and shuffles prev from (pair-1)&7.
 struct Fine2C6Pair {
   static constant constexpr uint WORDS = 28u;
-  uint3 c;
-  uint2 f;
-  bool odd;
-
-  struct Raw {
-    uint2 coarse;
-    uint2 fine;
-  };
-
-  template <typename LoadU1, typename LoadU2>
-  static METAL_FUNC Raw load_raw(const device uint* tile, uint pair, LoadU1 load_u1, LoadU2) {
-    const bool odd = (pair & 1u) != 0u;
-    const uint cbase = (pair >> 1u) * 3u + (odd ? 2u : 0u);
-    const uint ca = load_u1(tile + cbase);
-    const uint cb = odd ? 0u : load_u1(tile + cbase + 1u);
-    const uint fbase = 12u + 2u * pair;
-    const uint2 fine(load_u1(tile + fbase), load_u1(tile + fbase + 1u));
-    return {uint2(ca, cb), fine};
-  }
-
-  static METAL_FUNC Fine2C6Pair from_raw(Raw r, uint pair, uint prev_lane) {
-    const bool odd = (pair & 1u) != 0u;
-    const uint prev_a = simd_shuffle(r.coarse.x, prev_lane);
-    const uint prev_b = simd_shuffle(r.coarse.y, prev_lane);
-    const uint3 c = odd ? uint3(prev_a, prev_b, r.coarse.x) : uint3(prev_a, r.coarse.x, r.coarse.y);
-    return {c, r.fine, odd};
-  }
-
-  METAL_FUNC uint2 decode_phase(uint phase) const {
-    uint st0, st1;
-    if (!odd) {
-      if (phase == 0u) {
-        st0 = ((c.x << 14u) | (c.y >> 18u)) >> 8u;
-        st1 = ((c.y << 6u) | (c.z >> 26u)) >> 8u;
-      } else if (phase == 1u) {
-        st0 = ((c.x << 20u) | (c.y >> 12u)) >> 8u;
-        st1 = ((c.y << 12u) | (c.z >> 20u)) >> 8u;
-      } else if (phase == 2u) {
-        st0 = ((c.x << 26u) | (c.y >> 6u)) >> 8u;
-        st1 = ((c.y << 18u) | (c.z >> 14u)) >> 8u;
-      } else {
-        st0 = c.y >> 8u;
-        st1 = ((c.y << 24u) | (c.z >> 8u)) >> 8u;
-      }
-    } else {
-      if (phase == 0u) {
-        st0 = ((c.x << 30u) | (c.y >> 2u)) >> 8u;
-        st1 = ((c.y << 22u) | (c.z >> 10u)) >> 8u;
-      } else if (phase == 1u) {
-        st0 = ((c.y << 4u) | (c.z >> 28u)) >> 8u;
-        st1 = ((c.y << 28u) | (c.z >> 4u)) >> 8u;
-      } else if (phase == 2u) {
-        st0 = ((c.y << 10u) | (c.z >> 22u)) >> 8u;
-        st1 = (c.z << 2u) >> 8u;
-      } else {
-        st0 = ((c.y << 16u) | (c.z >> 16u)) >> 8u;
-        st1 = c.z & 0x00ffffffu;
-      }
-    }
-    const uint sh = 2u * phase;
-    const uint fn0 = (f.x >> sh) & 0x03030303u;
-    const uint fn1 = (f.y >> sh) & 0x03030303u;
-    return uint2(refine(st0, phase, 6u, 2u, fn0), refine(st1, phase, 6u, 2u, fn1));
-  }
-};
-
-// Fast non-overlapping register window for coarse_bits == 8, fine_bits == 2 (4.0 bpw, 32 uints = 128B/tile).
-// Each of the 8 pair lanes loads 2 coarse uints + 2 fine uints and shuffles prev from (pair-1)&7.
-struct Fine2C8Pair {
-  static constant constexpr uint WORDS = 32u;
-  Coarse8Pair coarse;
+  Coarse6Pair coarse;
   uint2 fine;
 
   struct Raw {
@@ -247,13 +207,29 @@ struct Fine2C8Pair {
   };
 
   template <typename LoadU1, typename LoadU2>
-  static METAL_FUNC Raw load_raw(const device uint* tile, uint pair, LoadU1, LoadU2 load_u2) {
-    return {load_u2(tile + 2u * pair), load_u2(tile + 16u + 2u * pair)};
+  static METAL_FUNC Raw load_raw(const device uint* tile, uint pair, LoadU1 load_u1, LoadU2 load_u2) {
+    const uint fbase = 12u + 2u * pair;
+    return {
+        Coarse6Pair::load_raw(tile, pair, load_u1, load_u2),
+        uint2(load_u1(tile + fbase), load_u1(tile + fbase + 1u))
+    };
   }
 
-  static METAL_FUNC Fine2C8Pair from_raw(Raw r, uint pair, uint prev_lane) {
-    return {Coarse8Pair::from_raw(r.words, pair, prev_lane), r.fine};
+  static METAL_FUNC Fine2C6Pair from_raw(Raw r, uint pair, uint prev_lane) {
+    return {Coarse6Pair::from_raw(r.words, pair, prev_lane), r.fine};
   }
+
+  METAL_FUNC uint2 decode_phase(uint phase) const {
+    const uint2 st = coarse.states(phase);
+    const uint2 fn = (fine >> (2u * phase)) & 0x03030303u;
+    return uint2(refine(st.x, phase, 6u, 2u, fn.x), refine(st.y, phase, 6u, 2u, fn.y));
+  }
+};
+
+// Fast non-overlapping register window for coarse_bits == 8, fine_bits == 2 (4.0 bpw, 32 uints = 128B/tile).
+struct Fine2C8Pair {
+  Coarse8Pair coarse;
+  uint2 fine;
 
   METAL_FUNC uint2 decode_phase(uint phase) const {
     const uint2 st = coarse.states(phase);
@@ -320,30 +296,28 @@ struct Pair {
   uint4 words;
   uint3 group;
 
+  template <bool SHUFFLE_PREVIOUS>
   static METAL_FUNC Pair load(const device uint* tile, PairLane lane, uint coarse_bits, uint fine_bits) {
-    const auto u1 = [](const device uint* p) { return *p; };
-    const auto u2 = [](const device uint* p) { return *reinterpret_cast<const device uint2*>(p); };
-    const uint pair = lane.pair, previous = lane.previous;
-    if (fine_bits == 0 && coarse_bits == 8) {
-      const auto window = Coarse8Pair::from_raw(Coarse8Pair::load_raw(tile, pair, u1, u2), pair, previous);
-      return {tile, uint4(window.prev, window.words, 0), 0};
-    }
-    if (fine_bits == 0 && coarse_bits == 10)
-      return {tile, Coarse10Pair::from_raw(Coarse10Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
-    if (fine_bits == 0 && coarse_bits == 12)
-      return {tile, Coarse12Pair::from_raw(Coarse12Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
-    if (fine_bits == 2 && coarse_bits == 8) {
-      const auto window = Fine2C8Pair::from_raw(Fine2C8Pair::load_raw(tile, pair, u1, u2), pair, previous);
-      return {tile, uint4(window.coarse.prev, window.coarse.words, 0), uint3(window.fine, 0)};
-    }
-    if (fine_bits == 3) {
-      const auto window = Fine3Pair::from_raw(Fine3Pair::load_raw(tile, pair, u1, u2), pair, previous);
-      return {tile, uint4(window.prev, window.words, 0), window.group};
-    }
-    return {tile, 0, 0};
+    if ((fine_bits == 0 && coarse_bits == 4) || (fine_bits != 0 && coarse_bits != 8))
+      return {tile, 0, 0};
+    const uint word_count = 2 * coarse_bits;
+    const uint first = lane.pair * coarse_bits / 4;
+    uint4 words(0, tile[first], tile[first + 1], coarse_bits > 8 ? tile[first + 2] : 0);
+    if constexpr (SHUFFLE_PREVIOUS)
+      words.x = simd_shuffle(words[(lane.pair + 1) * coarse_bits / 4 - first], lane.previous);
+    else
+      words.x = tile[(first + word_count - 1) % word_count];
+    if (coarse_bits % 4 == 2 && lane.pair % 2 == 1)
+      words = (words << 16) | uint4(words.yzw >> 16, 0);
+    const device uint* fine = tile + word_count + fine_bits * lane.pair;
+    if (fine_bits == 0)
+      return {tile, words, 0};
+    return {tile, words, uint3(fine[0], fine[1], fine_bits == 3 ? fine[2] : 0)};
   }
 
   METAL_FUNC uint2 decode_phase(uint pair, uint phase, uint coarse_bits, uint fine_bits) const {
+    if (fine_bits == 0 && coarse_bits == 6)
+      return Coarse6Pair{words.xyz}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 8)
       return Coarse8Pair{words.x, words.yz}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 10)

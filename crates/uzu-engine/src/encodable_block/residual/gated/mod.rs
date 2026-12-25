@@ -12,14 +12,67 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         linear::InputRhtParameters,
+        normalization::Normalization,
         residual::{
-            PendingGatedWrite, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput,
-            gated::read::GatedResidualRead,
+            BatchResidual, ResidualConnection, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream,
+            SublayerInput, encode_post_norm, gated::read::GatedResidualRead,
         },
     },
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
 };
+
+struct PendingGatedWrite<B: Backend> {
+    write_gates: B::ScratchBuffer,
+    update: B::ScratchBuffer,
+}
+
+pub struct GatedResidualStream<B: Backend> {
+    pub stream: B::ScratchBuffer,
+    // A batched mixer owns the packed buffer but accesses only its lane.
+    bytes: std::range::Range<usize>,
+    pending: Option<PendingGatedWrite<B>>,
+    write_gates: Option<B::ScratchBuffer>,
+}
+
+impl<B: Backend> GatedResidualStream<B> {
+    pub fn new(stream: B::ScratchBuffer) -> Self {
+        let bytes = (0..stream.size()).into();
+        Self::lane(stream, bytes)
+    }
+
+    pub(crate) fn lane(
+        stream: B::ScratchBuffer,
+        bytes: std::range::Range<usize>,
+    ) -> Self {
+        Self {
+            stream,
+            bytes,
+            pending: None,
+            write_gates: None,
+        }
+    }
+
+    pub fn flush(
+        &mut self,
+        write: &<B::Kernels as Kernels<B>>::GatedResidualWriteKernel,
+        batch_dim: u32,
+        command_buffer: &mut B::Encoder,
+    ) {
+        debug_assert!(self.write_gates.is_none());
+        if let Some(p) = self.pending.take() {
+            write.encode(
+                (&mut self.stream).subrange_mut(self.bytes),
+                &p.write_gates,
+                &p.update,
+                batch_dim,
+                command_buffer,
+            );
+        }
+    }
+}
+
+impl<B: Backend> ResidualStream<B> for GatedResidualStream<B> {}
 
 pub struct GatedResidualConnection<B: Backend> {
     read: GatedResidualRead<B>,
@@ -46,52 +99,49 @@ impl<B: Backend> GatedResidualConnection<B> {
             read,
         })
     }
+}
 
-    pub fn encode<E: From<ResidualEncodeError<B>>>(
+impl<B: Backend> ResidualConnection<B> for GatedResidualConnection<B> {
+    fn read(
         &self,
-        mut stream: ResidualStream<B>,
-        batch_dim: u32,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
+        stream: &mut dyn ResidualStream<B>,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
-    ) -> Result<ResidualStream<B>, E> {
-        let (mixed, write_gates) = self.read_input(&mut stream, batch_dim, command_buffer)?;
-        let update = sublayer_body(SublayerInput::Single(mixed), command_buffer)?;
-        let ResidualStream::Gated {
-            pending,
-            ..
-        } = &mut stream
-        else {
-            unreachable!()
-        };
-        *pending = Some(PendingGatedWrite {
-            write_gates,
-            update,
-        });
-        Ok(stream)
-    }
-
-    pub(super) fn read_input(
-        &self,
-        stream: &mut ResidualStream<B>,
-        batch_dim: u32,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
-        let ResidualStream::Gated {
-            stream,
-            bytes,
-            pending,
-        } = stream
-        else {
-            unreachable!()
-        };
+    ) -> Result<SublayerInput<B>, ResidualEncodeError<B>> {
+        assert!(pre_norm.is_none());
+        let stream = stream.downcast_mut::<GatedResidualStream<B>>();
+        debug_assert!(stream.write_gates.is_none());
+        let pending = stream.pending.take();
         let pending_ref = pending.as_ref().map(|p| GatedResidualPendingWrite {
             write_gates: &p.write_gates,
             update: &p.update,
         });
-        let (mixed, gates) =
-            self.read.encode((&mut *stream).subrange_mut(*bytes), pending_ref, batch_dim, command_buffer)?;
-        *pending = None;
-        Ok((mixed, gates.unwrap()))
+        let (mixed, write_gates) = self.read.encode(
+            (&mut stream.stream).subrange_mut(stream.bytes),
+            pending_ref,
+            row_count,
+            command_buffer,
+        )?;
+        stream.write_gates = write_gates;
+        Ok(SublayerInput::Single(mixed))
+    }
+
+    fn write(
+        &self,
+        stream: Box<dyn ResidualStream<B>>,
+        update: B::ScratchBuffer,
+        row_count: u32,
+        post_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<dyn ResidualStream<B>>, ResidualEncodeError<B>> {
+        let mut stream = stream.downcast::<GatedResidualStream<B>>();
+        let update = encode_post_norm(post_norm, update, row_count, command_buffer)?;
+        stream.pending = Some(PendingGatedWrite {
+            write_gates: stream.write_gates.take().unwrap(),
+            update,
+        });
+        Ok(stream)
     }
 }
 
@@ -124,53 +174,56 @@ impl<B: Backend> GatedResidualHead<B> {
                 .map_err(ResidualNewError::Backend)?,
         })
     }
+}
 
-    pub fn expand(
+impl<B: Backend> BatchResidual<B> for GatedResidualHead<B> {
+    fn batch_stream(
+        &self,
+        buffer: B::ScratchBuffer,
+    ) -> Box<dyn ResidualStream<B>> {
+        Box::new(GatedResidualStream::new(buffer))
+    }
+
+    fn batch_rows(
+        &self,
+        stream: Box<dyn ResidualStream<B>>,
+        rows: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> B::ScratchBuffer {
+        let mut stream = stream.downcast::<GatedResidualStream<B>>();
+        stream.flush(&self.write, rows, command_buffer);
+        stream.stream
+    }
+}
+
+impl<B: Backend> ResidualHead<B> for GatedResidualHead<B> {
+    fn batch(&self) -> Option<&dyn BatchResidual<B>> {
+        Some(self)
+    }
+
+    fn expand(
         &self,
         embeddings: B::ScratchBuffer,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
-    ) -> Result<ResidualStream<B>, B::Error> {
+    ) -> Result<Box<dyn ResidualStream<B>>, B::Error> {
         let mut stream = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.stream_count, self.model_dim], DataType::BF16)?;
         self.expand.encode(&embeddings, &mut stream, batch_dim, command_buffer);
-        Ok(ResidualStream::Gated {
-            bytes: (0..stream.size()).into(),
-            stream,
-            pending: None,
-        })
+        Ok(Box::new(GatedResidualStream::new(stream)))
     }
 
-    pub(super) fn flush_write(
+    fn capture_hidden_feature(
         &self,
-        stream: impl BufferMut<B>,
-        pending: &mut Option<PendingGatedWrite<B>>,
-        batch_dim: u32,
-        command_buffer: &mut B::Encoder,
-    ) {
-        if let Some(p) = pending.take() {
-            self.write.encode(stream, &p.write_gates, &p.update, batch_dim, command_buffer);
-        }
-    }
-
-    pub fn average_residuals(
-        &self,
-        stream: &mut ResidualStream<B>,
+        stream: &mut dyn ResidualStream<B>,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let ResidualStream::Gated {
-            stream,
-            bytes,
-            pending,
-        } = stream
-        else {
-            unreachable!();
-        };
-        self.flush_write((&mut *stream).subrange_mut(*bytes), pending, batch_dim, command_buffer);
+        let stream = stream.downcast_mut::<GatedResidualStream<B>>();
+        stream.flush(&self.write, batch_dim, command_buffer);
         let mut features = command_buffer.allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)?;
         self.mean_pool.encode(
-            (&*stream).subrange(*bytes),
+            (&stream.stream).subrange(stream.bytes),
             &mut features,
             self.stream_count,
             self.model_dim,
@@ -180,21 +233,20 @@ impl<B: Backend> GatedResidualHead<B> {
         Ok(features)
     }
 
-    pub fn readout(
+    fn readout(
         &self,
-        stream: ResidualStream<B>,
+        stream: Box<dyn ResidualStream<B>>,
         batch_offset: u32,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
-    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
-        let ResidualStream::Gated {
+    ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>> {
+        let GatedResidualStream {
             mut stream,
             bytes,
             pending,
-        } = stream
-        else {
-            unreachable!();
-        };
+            write_gates,
+        } = *stream.downcast::<GatedResidualStream<B>>();
+        debug_assert!(write_gates.is_none());
         let row_bytes = size_for_shape(&[self.stream_count, self.model_dim], DataType::BF16);
         let start = bytes.start + batch_offset as usize * row_bytes;
         let end = start + batch_dim as usize * row_bytes;
@@ -213,6 +265,6 @@ impl<B: Backend> GatedResidualHead<B> {
         });
         let (mixed, _) =
             self.read.encode((&mut stream).subrange_mut(start..end), pending_ref, batch_dim, command_buffer)?;
-        Ok(mixed)
+        Ok((mixed, 0))
     }
 }

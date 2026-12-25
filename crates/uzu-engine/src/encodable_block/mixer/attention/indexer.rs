@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -17,7 +17,11 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        mixer::attention::{ATTENTION_SUFFIX_CAPACITY, AttentionNewError, KVCacheState, rope::RoPE},
+        mixer::attention::{
+            ATTENTION_SUFFIX_CAPACITY, AttentionNewError, KVCacheState,
+            rope::RoPE,
+            state::{allocate_sparse_or_dense, map_sparse},
+        },
     },
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
@@ -162,8 +166,8 @@ impl<B: Backend> Indexer<B> {
             projected.subrange(skipped_query_bytes..),
             query_codes.as_mut(),
             query_scales.as_mut(),
-            Some(&mut keys.block_codes),
-            Some(&mut keys.block_scales),
+            Some(keys.block_codes.as_mut()),
+            Some(keys.block_scales.as_mut()),
             None::<&mut B::ScratchBuffer>,
             None::<&mut B::ScratchBuffer>,
             Some(rope.inverse_frequencies),
@@ -200,8 +204,8 @@ impl<B: Backend> Indexer<B> {
         self.kernel.select_blocks(
             &query_codes,
             &query_scales,
-            &keys.block_codes,
-            &keys.block_scales,
+            keys.block_codes.as_ref(),
+            keys.block_scales.as_ref(),
             suffix,
             prefix,
             ATTENTION_SUFFIX_CAPACITY,
@@ -221,11 +225,12 @@ impl<B: Backend> Indexer<B> {
 }
 
 pub struct IndexerCache<B: Backend> {
-    head_dim: u32,
+    head_dim: usize,
     compression_ratio: u32,
+    max_cached_blocks: usize,
     unpooled_keys: B::GlobalGpuBuffer,
-    block_codes: B::GlobalGpuBuffer,
-    block_scales: B::GlobalGpuBuffer,
+    block_codes: Box<dyn GpuBuffer<B>>,
+    block_scales: Box<dyn GpuBuffer<B>>,
     unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
     accept: <B::Kernels as Kernels<B>>::IndexerCacheUpdateKernel,
 }
@@ -241,12 +246,12 @@ impl<B: Backend> IndexerCache<B> {
         check(state.head_dim == 128 && state.compression_ratio == 4)?;
         let blocks = count / state.compression_ratio;
         let tail = count % state.compression_ratio;
-        let dim = state.head_dim as usize;
+        let dim = state.head_dim;
         let coordinates = state.unpooled_rope_coordinates.is_some();
         snapshot.section(
             b"INDX",
             &[
-                state.head_dim.into(),
+                state.head_dim as u64,
                 state.compression_ratio.into(),
                 ATTENTION_SUFFIX_CAPACITY.into(),
                 blocks.into(),
@@ -257,10 +262,16 @@ impl<B: Backend> IndexerCache<B> {
 
         // indexer_cache_update.metal writes accepted pooled rows after the
         // draft region, but packs the unpooled tail at row zero.
-        let start = ATTENTION_SUFFIX_CAPACITY as usize;
+        check(blocks as usize <= state.max_cached_blocks)?;
+        // A short prefix can leave the entire pooled region unmapped.
+        let start = if blocks == 0 {
+            0
+        } else {
+            ATTENTION_SUFFIX_CAPACITY as usize
+        };
         let end = start + blocks as usize;
-        snapshot.ranges(b"ICOD", field!(state, block_codes), &[start * dim..end * dim])?;
-        snapshot.ranges(b"ISCL", field!(state, block_scales), &[start * 2..end * 2])?;
+        snapshot.kv(b"ICOD", field!(state, block_codes), &[start * dim..end * dim])?;
+        snapshot.kv(b"ISCL", field!(state, block_scales), &[start * 2..end * 2])?;
         snapshot.ranges(b"ITAI", field!(state, unpooled_keys), &[0..tail as usize * dim * 2])?;
         if coordinates {
             let buffer = match &mut state {
@@ -288,13 +299,15 @@ impl<B: Backend> IndexerCache<B> {
         let head_dim = config.head_dim as usize;
         let has_rope_coordinates = matches!(rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
-        let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
+        let max_cached_blocks = (max_elements / config.compression_ratio) as usize;
+        let block_rows = max_cached_blocks + ATTENTION_SUFFIX_CAPACITY as usize;
         Ok(Self {
-            head_dim: config.head_dim,
+            head_dim,
             compression_ratio: config.compression_ratio,
+            max_cached_blocks,
             unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
-            block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
-            block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
+            block_codes: allocate_sparse_or_dense(context, block_rows * head_dim)?,
+            block_scales: allocate_sparse_or_dense(context, block_rows * DataType::BF16.size_in_bytes())?,
             unpooled_rope_coordinates: has_rope_coordinates
                 .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
                 .transpose()?,
@@ -307,6 +320,22 @@ impl<B: Backend> IndexerCache<B> {
         })
     }
 
+    pub fn prepare(
+        &mut self,
+        prefix_length: u32,
+        suffix_length: u32,
+    ) -> Result<(), B::Error> {
+        let cached_blocks =
+            (((prefix_length + suffix_length) / self.compression_ratio) as usize).min(self.max_cached_blocks);
+        let required_rows = if cached_blocks > 0 {
+            ATTENTION_SUFFIX_CAPACITY as usize + cached_blocks
+        } else {
+            suffix_length as usize
+        };
+        map_sparse(self.block_codes.as_mut(), required_rows * self.head_dim)?;
+        map_sparse(self.block_scales.as_mut(), required_rows * DataType::BF16.size_in_bytes())
+    }
+
     pub fn encode_accept(
         &mut self,
         prefix: u32,
@@ -315,8 +344,8 @@ impl<B: Backend> IndexerCache<B> {
     ) {
         if !accepted.is_empty() {
             self.accept.encode(
-                &mut self.block_codes,
-                &mut self.block_scales,
+                self.block_codes.as_mut(),
+                self.block_scales.as_mut(),
                 &mut self.unpooled_keys,
                 accepted,
                 accepted.len() as u32,

@@ -5,7 +5,7 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::{
         common::{
-            Backend, Context,
+            Backend, BufferMut, CommandBufferEncoding, Context,
             gpu_types::gemm::GemmDTransform,
             kernel::{
                 ActivationQuantization, ActivationTransform,
@@ -234,7 +234,7 @@ fn tail_biting_int8_matches_full_precision() {
     let kernel = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
     for (bits, m, n) in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
         .into_iter()
-        .flat_map(|bits| [(17, 45), (64, 4096), (67, 48)].map(|(m, n)| (bits, m, n)))
+        .flat_map(|bits| [(2, 45), (16, 4096), (17, 45), (64, 4096), (67, 48), (323, 2048)].map(|(m, n)| (bits, m, n)))
     {
         let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
         let codes: Vec<u32> =
@@ -349,9 +349,33 @@ fn tail_biting_int8_forced_plans_match_reference() {
             },
             45u32,
         ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x32x256_Simdgroups1x1,
+                split_k: 1,
+            },
+            45u32,
+        ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x32x128_Simdgroups1x2x2,
+                split_k: 1,
+            },
+            48u32,
+        ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x16x256_Simdgroups1x1x4,
+                split_k: 1,
+            },
+            45u32,
+        ),
     ];
     let scales = create_buffer_with_data::<Metal, _>(&context, &[f16::ONE; STRIDE as usize]);
-    for m in [17u32, 32, 33, 64, 67] {
+    for m in [2u32, 8, 16, 17, 32, 33, 64, 67] {
         let mut x = vec![bf16::ZERO; (m * K) as usize];
         for (token, row) in x.as_chunks_mut::<{ K as usize }>().0.iter_mut().enumerate() {
             let a = amplitude(token);
@@ -408,5 +432,75 @@ fn tail_biting_int8_forced_plans_match_reference() {
                 assert!(row[n as usize..].iter().all(|&v| v == bf16::ONE));
             }
         }
+    }
+}
+
+#[uzu_test]
+fn tail_biting_shares_paired_rows_between_adjacent_outputs() {
+    const K: u32 = 1536;
+    const COLUMNS: u32 = 32;
+    const STRIDE: u32 = 2 * COLUMNS;
+    let context = shared_metal_context();
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    let plan = GemmPlan {
+        engine: GemmEngine::Simdgroup,
+        tiling: GemmTiling::Tile8x32x64_Simdgroups1x2x4,
+        split_k: 1,
+    };
+    let rht = ActivationTransform::<Metal>::input_rht(&context, DataType::BF16, 128, false).unwrap();
+    let pair_rows =
+        ActivationTransform::<Metal>::quantize(&context, DataType::BF16, 128, ActivationFormat::PairedRows).unwrap();
+    let signs: Vec<i32> = (0..K).map(|i| 1 - 2 * i32::from(i % 3 == 0)).collect();
+    let signs = create_sign_buffer::<Metal>(&context, &signs);
+    let scales = create_buffer_with_data::<Metal, _>(&context, &[f16::ONE; COLUMNS as usize]);
+    let encoding = TailBitingEncoding::new(2.5, 1.0 / 32.0).unwrap();
+    let codes = [0x9E37_79B9u32, 0x85EB_CA77].map(|seed| {
+        let words: Vec<u32> = (1..=encoding.layout.code_words(COLUMNS, K)).map(|i| i.wrapping_mul(seed)).collect();
+        create_buffer_with_data::<Metal, _>(&context, &words)
+    });
+    for m in [2, 5, 8, 67] {
+        let input: Vec<bf16> = (0..m * K).map(|i| bf16::from_f32((i as f32 * 0.37).sin())).collect();
+        let input = create_buffer_with_data::<Metal, _>(&context, &input);
+        let run = |paired: bool| {
+            let mut output = create_buffer_with_data::<Metal, _>(&context, &vec![bf16::ZERO; (m * STRIDE) as usize]);
+            let mut cb = context.create_command_buffer(None, None).unwrap();
+            let a = if paired {
+                pair_rows.prepare_quantized(&input, Some(&signs), m, K, &mut cb).unwrap()
+            } else {
+                let mut rotated = cb.allocate_scratch((m * K) as usize * size_of::<bf16>()).unwrap();
+                rht.encode_fp(&input, &mut rotated, Some(&signs), m, K, &mut cb);
+                MatmulA::full_precision(rotated)
+            };
+            for (part, codes) in codes.iter().enumerate() {
+                let first = part * COLUMNS as usize;
+                let end = ((m - 1) * STRIDE + COLUMNS) as usize + first;
+                let arguments = MatmulArguments {
+                    a: a.as_ref(),
+                    b: MatmulB::Trellis {
+                        codes,
+                        row_scales: &scales,
+                        encoding: TrellisEncoding::TailBiting(encoding),
+                    },
+                    b_leading_dimension: None,
+                    b_transpose: true,
+                    output: MatmulOutput {
+                        values: (&mut output).subrange_mut(first * size_of::<bf16>()..end * size_of::<bf16>()),
+                        row_stride: Some(STRIDE),
+                        ops: MatmulDOps::none(),
+                    },
+                    gather: None::<MatmulGather<&<Metal as Backend>::GlobalGpuBuffer>>,
+                    m,
+                    n: COLUMNS,
+                    k: K,
+                };
+                gemm.encode_plan(arguments, plan, &mut cb).unwrap();
+            }
+            drop(a);
+            submit_command_buffer(cb);
+            buffer_to_vec::<Metal, bf16>(&context, &output)
+        };
+        let paired = run(true);
+        assert!(paired.iter().any(|&value| value != bf16::ZERO));
+        assert_eq!(paired, run(false), "M={m}");
     }
 }

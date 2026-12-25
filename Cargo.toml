@@ -73,7 +73,7 @@ rangemap = "1.8.0"
 futures = "0.3.34"
 futures-timer = "3.0.4"
 async-lock = "3.4.2"
-async-fs = "2.2.0"
+blocking = "1.7.0"
 parking_lot = "0.12.5"
 
 libc = "0.2.191"

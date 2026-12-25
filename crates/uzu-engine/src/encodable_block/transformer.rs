@@ -1,18 +1,19 @@
-use std::{cmp::Reverse, range::Range, sync::Arc};
+use std::{cmp::Reverse, io, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::encodable_block::embedding_table_disk::PendingLookup;
 use crate::{
     backends::common::{Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding},
     config::{residual::AnyResidualConfig, transformer::TransformerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{self, SharedFiles},
         linear::InputRhtParameters,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
+        residual::{GatedResidualStream, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -296,7 +297,7 @@ pub struct TransformerEncodeOutput<B: Backend> {
 
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
-    stream: ResidualStream<B>,
+    stream: Box<dyn ResidualStream<B>>,
     pub(super) capture_hidden: bool,
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
@@ -461,7 +462,7 @@ pub struct Transformer<B: Backend> {
     schedule: LayerSchedule,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
-    residual_head: ResidualHead<B>,
+    residual_head: Box<dyn ResidualHead<B>>,
     captures_output: bool,
 }
 
@@ -491,7 +492,6 @@ impl<B: Backend> Transformer<B> {
 
         let num_layers = transformer_config.layer_configs.len() as u32;
         let mut layers = Vec::with_capacity(num_layers as usize);
-        let mut files = SharedFiles::default();
         for (layer_config, layer_index) in transformer_config.layer_configs.iter().zip(0u32..) {
             let layer_loader = parameter_tree.subtree(&format!("layers.{}", layer_index));
 
@@ -504,7 +504,6 @@ impl<B: Backend> Transformer<B> {
                 layer_config,
                 &residual_config,
                 &layer_loader,
-                &mut files,
                 context,
             )
             .await
@@ -540,7 +539,7 @@ impl<B: Backend> Transformer<B> {
             return Err(TransformerNewError::MultipleLoops);
         }
 
-        let residual_head = ResidualHead::new(
+        let residual_head = <dyn ResidualHead<B>>::new(
             &residual_config,
             schedule.block_source_capacity,
             transformer_config.model_dim,
@@ -569,10 +568,6 @@ impl<B: Backend> Transformer<B> {
         id: LayerId,
     ) -> &TransformerLayer<B> {
         &self.layers[id.0 as usize]
-    }
-
-    pub fn speculation_supported(&self) -> bool {
-        self.layers.iter().all(|layer| layer.speculation_supported())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
@@ -616,7 +611,7 @@ impl<B: Backend> Transformer<B> {
     pub fn encode(
         &self,
         input: B::ScratchBuffer,
-        per_layer_inputs: Option<impl BufferRef<B>>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
         state: Option<&mut TransformerState<B>>,
@@ -660,7 +655,7 @@ impl<B: Backend> Transformer<B> {
     pub fn encode_pre_ngram(
         &self,
         pass: TransformerPass<B>,
-        per_layer_inputs: Option<impl BufferRef<B>>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut B::Encoder,
@@ -678,7 +673,7 @@ impl<B: Backend> Transformer<B> {
         &self,
         pass: TransformerPass<B>,
         until: usize,
-        per_layer_inputs: Option<impl BufferRef<B>>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<&mut TransformerState<B>>,
         command_buffer: &mut B::Encoder,
@@ -707,10 +702,10 @@ impl<B: Backend> Transformer<B> {
 
             match step.loop_action {
                 None => (),
-                Some(LoopAction::Start) => self.residual_head.start_loop(&mut stream),
+                Some(LoopAction::Start) => self.residual_head.start_loop(stream.as_mut()),
                 Some(LoopAction::Restart) => self
                     .residual_head
-                    .restart_loop(&mut stream, command_buffer)
+                    .restart_loop(stream.as_mut(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?,
             }
 
@@ -723,7 +718,7 @@ impl<B: Backend> Transformer<B> {
                 && let StepState::Owned(id) = step.state
                 && let Some(state) = state.as_deref_mut()
                 && layer.try_encode_cache_only(
-                    &mut stream,
+                    stream.as_mut(),
                     batch_dim,
                     &mut state.states[id.0 as usize],
                     command_buffer,
@@ -745,7 +740,7 @@ impl<B: Backend> Transformer<B> {
             if capture_hidden && step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(stream.as_mut(), batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -768,7 +763,7 @@ impl<B: Backend> Transformer<B> {
             if capture_hidden && step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(stream.as_mut(), batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -792,7 +787,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub(super) fn supports_decode_batch(&self) -> bool {
-        self.residual_head.supports_decode_batch()
+        self.residual_head.batch().is_some()
             && self.schedule.readout_steps.is_empty()
             && self.batch_start() < self.schedule.cache_steps.len()
     }
@@ -816,6 +811,7 @@ impl<B: Backend> Transformer<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<Vec<TransformerEncodeOutput<B>>, TransformerEncodeError<B>> {
         debug_assert!(self.supports_decode_batch());
+        let batch = self.residual_head.batch().expect("residual supports decode batching");
         let first = self.batch_start();
         let (mut streams, mut lanes): (Vec<_>, Vec<_>) = lanes
             .into_iter()
@@ -841,11 +837,7 @@ impl<B: Backend> Transformer<B> {
                     let end = offset + buffer.size() / rows as usize * topology.size() as usize;
                     let bytes = (offset..end).into();
                     offset = end;
-                    ResidualStream::Gated {
-                        stream: buffer,
-                        bytes,
-                        pending: None,
-                    }
+                    Box::new(GatedResidualStream::<B>::lane(buffer, bytes)) as Box<dyn ResidualStream<B>>
                 } else {
                     separate.next().unwrap()
                 };
@@ -854,7 +846,7 @@ impl<B: Backend> Transformer<B> {
                     StepState::Shared(id) => MaybeMut::Const(state.states[id.0 as usize].mixer.as_ref()),
                 };
                 let stream = layer.encode_mixer(stream, topology, Some(mixer), None, command_buffer)?;
-                let buffer = self.residual_head.batch_rows(stream, topology.size(), command_buffer);
+                let buffer = batch.batch_rows(stream, topology.size(), command_buffer);
                 if in_place {
                     packed = Some(buffer);
                 } else {
@@ -870,11 +862,11 @@ impl<B: Backend> Transformer<B> {
                 None => pack_rows::<B>(mixed.iter(), command_buffer).map_err(TransformerEncodeError::Backend)?,
             };
             mixed.clear();
-            let output =
-                layer.encode_mlp(self.residual_head.batch_stream(input), &packed_topology, None, command_buffer)?;
-            let keep_packed =
-                matches!(output, ResidualStream::Gated { .. }) && !step.captures_hidden && index + 1 < steps.len();
-            let output = self.residual_head.batch_rows(output, rows, command_buffer);
+            let output = layer.encode_mlp(batch.batch_stream(input), &packed_topology, None, command_buffer)?;
+            let keep_packed = (output.as_ref() as &dyn std::any::Any).is::<GatedResidualStream<B>>()
+                && !step.captures_hidden
+                && index + 1 < steps.len();
+            let output = batch.batch_rows(output, rows, command_buffer);
             if keep_packed {
                 packed = Some(output);
                 continue;
@@ -883,11 +875,11 @@ impl<B: Backend> Transformer<B> {
                 split_rows::<B>(&output, rows, lanes.iter().map(|(topology, _, _)| topology.size()), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
             for (part, (topology, _, features)) in parts.into_iter().zip(&mut lanes) {
-                let mut stream = self.residual_head.batch_stream(part);
+                let mut stream = batch.batch_stream(part);
                 if step.captures_hidden {
                     features.push(
                         self.residual_head
-                            .capture_hidden_feature(&mut stream, topology.size(), command_buffer)
+                            .capture_hidden_feature(stream.as_mut(), topology.size(), command_buffer)
                             .map_err(TransformerEncodeError::Backend)?,
                     );
                 }
@@ -914,7 +906,7 @@ impl<B: Backend> Transformer<B> {
     pub fn finish(
         &self,
         pass: TransformerPass<B>,
-        per_layer_inputs: Option<impl BufferRef<B>>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut B::Encoder,
@@ -956,7 +948,7 @@ impl<B: Backend> Transformer<B> {
 
     fn encode_output(
         &self,
-        stream: ResidualStream<B>,
+        stream: Box<dyn ResidualStream<B>>,
         output_range: Range<u32>,
         batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
@@ -989,40 +981,57 @@ impl<B: Backend> Transformer<B> {
         Ok(output)
     }
 
-    pub fn start_ngram_read<'a>(
-        &'a self,
+    pub fn start_ngram_read(
+        &self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-        ahead: Option<NGramRead<'a>>,
-    ) -> NGramRead<'a> {
-        let mut lookups = Vec::new();
-        for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
-            for (op, op_state) in layer.ngram_injections(stream_ops) {
-                lookups.push((op.ngram_embedding(), op.ngram_ids(op_state, token_ids, parents)));
+        ahead: Option<NGramRead>,
+    ) -> NGramRead {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut ahead = ahead.into_iter().flat_map(|ahead| ahead.lookups);
+            let mut lookups = Vec::new();
+            for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
+                for (op, op_state) in layer.ngram_injections(stream_ops) {
+                    lookups.push(op.start_read(op_state, token_ids, parents, ahead.next()));
+                }
+            }
+            debug_assert!(ahead.next().is_none());
+            NGramRead {
+                lookups,
+                token_ids: token_ids.into(),
             }
         }
-        NGramRead {
-            lookup: embedding_table_disk::start_lookup(&lookups, ahead.map(|ahead| ahead.lookup)),
-            token_ids: token_ids.into(),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (state, token_ids, parents, ahead);
+            unreachable!("n-gram embeddings are not supported on wasm32")
         }
     }
 
     pub fn finish_ngram_read(
         &self,
         state: &mut TransformerState<B>,
-        read: NGramRead<'_>,
-    ) -> std::io::Result<()> {
-        let rows = read.lookup.finish()?;
-        let injections = self
-            .layers
-            .iter()
-            .zip(&mut state.stream_ops)
-            .flat_map(|(layer, stream_ops)| layer.ngram_injections(stream_ops));
-        for ((op, op_state), row) in injections.zip(rows) {
-            op.fill_rows(op_state, &read.token_ids, row);
+        read: NGramRead,
+    ) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let injections = self
+                .layers
+                .iter()
+                .zip(&mut state.stream_ops)
+                .flat_map(|(layer, stream_ops)| layer.ngram_injections(stream_ops));
+            for ((op, op_state), lookup) in injections.zip(read.lookups) {
+                op.fill_rows(op_state, &read.token_ids, lookup.finish()?);
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (state, read);
+            unreachable!("n-gram embeddings are not supported on wasm32")
+        }
     }
 
     pub fn prepare_ngram_rows(
@@ -1030,14 +1039,16 @@ impl<B: Backend> Transformer<B> {
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         let read = self.start_ngram_read(state, token_ids, parents, None);
         self.finish_ngram_read(state, read)
     }
 }
 
-pub struct NGramRead<'a> {
-    lookup: embedding_table_disk::PendingLookup<'a>,
+pub struct NGramRead {
+    #[cfg(not(target_arch = "wasm32"))]
+    lookups: Vec<PendingLookup>,
+    #[cfg(not(target_arch = "wasm32"))]
     token_ids: Box<[u32]>,
 }
 

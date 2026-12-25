@@ -27,8 +27,9 @@ fn snapshot_excludes_sparse_draft_rows_and_unused_tail() {
         let mut state = IndexerCache::<Metal> {
             head_dim: 128,
             compression_ratio: 4,
-            block_codes: marked(128, &[5], 0x11),
-            block_scales: marked(2, &[5], 0x22),
+            max_cached_blocks: 3,
+            block_codes: Box::new(marked(128, &[5], 0x11)),
+            block_scales: Box::new(marked(2, &[5], 0x22)),
             unpooled_keys: marked(256, draft, 0x33),
             unpooled_rope_coordinates: Some(marked(12, draft, 0x44)),
             accept: <<Metal as Backend>::Kernels as Kernels<Metal>>::IndexerCacheUpdateKernel::new(

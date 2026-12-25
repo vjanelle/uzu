@@ -1269,7 +1269,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         context_ring: Option<&mut B::GlobalGpuBuffer>,
         allocation_pool: &Arc<B::AllocationPool>,
         tokens: &[u64],
-        ahead: Option<NGramRead<'_>>,
+        ahead: Option<NGramRead>,
         sample: bool,
         prefill_end: u32,
         #[cfg(backend = "metal")] interleave: Option<&mut std::time::Instant>,
