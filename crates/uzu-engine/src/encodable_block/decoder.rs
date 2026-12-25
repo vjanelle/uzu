@@ -245,18 +245,20 @@ impl<B: Backend> Decoder<B> {
     }
 
     #[cfg(backend = "metal")]
-    pub(crate) fn encode_prefill_half(
+    pub(crate) fn encode_prefill_until(
         &self,
         mut pass: DecoderPass<B>,
+        until: usize,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
-        pass.transformer = self.transformer.encode_prefill_half(
+        pass.transformer = self.transformer.encode_steps(
             pass.transformer,
+            until,
             pass.per_layer_inputs.as_ref(),
             batch_dim,
-            state,
+            Some(state),
             command_buffer,
         )?;
         Ok(pass)

@@ -170,6 +170,7 @@ impl<B: Backend> LanguageModel<B> {
             // Older checkpoints contain unordered MoE sums and different prefill batches.
             "ordered-moe-2",
             shoji::traits::backend::chat_token::PREFILL_BLOCK,
+            super::stream::FAST_PREFILL_BLOCK,
             B::NAME,
             context.device_name()?,
             context.device_capabilities().bits(),

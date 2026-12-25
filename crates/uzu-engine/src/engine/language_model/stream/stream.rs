@@ -33,7 +33,7 @@ use crate::{
         batch::{Completion, Dispatch, Registration},
         grammar::Grammar,
         state::{Acceptance, LanguageModelState},
-        stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
+        stream::{FAST_PREFILL_BLOCK, LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
     speculators::dflash_tfm::TreeDraft,
     trie,
@@ -291,6 +291,17 @@ fn plan_ngram_prefill_chunks(
     chunks
 }
 
+// Keep the token rows together: changing their grouping can change MoE routing.
+// Each interval costs roughly one checkpoint block. The caller submits the last one.
+#[cfg(backend = "metal")]
+fn prefill_breaks(
+    steps: usize,
+    rows: usize,
+) -> impl Iterator<Item = usize> {
+    let intervals = rows.div_ceil(PREFILL_BLOCK).min(steps);
+    (1..intervals).map(move |i| steps * i / intervals)
+}
+
 fn prefill_token_chunks(
     tokens: &[u64],
     scheduled_block: Option<usize>,
@@ -438,7 +449,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 LanguageModelInput::Tokens(tokens) => {
                     total_input_length += tokens.len();
                     let block = if fast_prefill && !checkpoint_only && Some(part_index) == last_text {
-                        2 * PREFILL_BLOCK
+                        FAST_PREFILL_BLOCK
                     } else {
                         PREFILL_BLOCK
                     };
@@ -499,9 +510,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         #[cfg(backend = "metal")]
         let _prefill = (scheduled && B::NAME == "metal").then(|| self.model.batcher.prefill_pass());
         let mut recorded = false;
-        for (index, &step) in steps[..prefix_count].iter().enumerate() {
+        #[cfg(backend = "metal")]
+        let mut final_turn = None;
+        for (index, &step) in steps.iter().enumerate() {
+            let sampling = index == prefix_count;
             #[cfg(backend = "metal")]
             let mut turn = if matches!(self.schedule, Schedule::Ordinary(_))
+                && (!sampling || (fast_prefill && final_chunk.len() > PREFILL_BLOCK))
                 && let Some(turn) = self.model.batcher.prefill_turn().await
             {
                 // A review may have started while we waited for another prompt.
@@ -513,6 +528,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             } else {
                 None
             };
+            if sampling {
+                // Keep the final interval and sampling in the generation job.
+                #[cfg(backend = "metal")]
+                {
+                    final_turn = turn;
+                }
+                break;
+            }
             if !recorded {
                 let result = match step {
                     LanguageModelInput::Tokens(chunk) => Self::prefill_tokens(
@@ -637,7 +660,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 false,
                 prefill_end,
                 #[cfg(backend = "metal")]
-                None,
+                final_turn.as_mut().map(|(_, start)| start),
                 &mut command_buffer,
                 &mut pendings,
             )
@@ -658,7 +681,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             true,
             prefill_end,
             #[cfg(backend = "metal")]
-            None,
+            final_turn.as_mut().map(|(_, start)| start),
             &mut command_buffer,
             &mut pendings,
         )
@@ -1298,37 +1321,40 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             })
         });
 
-        // Yield halfway through an ordinary, contested block. The residual and
-        // draft taps stay in the same pass. Only the final submission accepts rows.
+        // Resume the same pass after each pause. Only the final submission accepts rows.
         #[cfg(backend = "metal")]
         if let Some(started) = interleave {
-            pass = model.decoder.encode_prefill_half(
-                pass,
-                &batch_dim,
-                &mut model_state.transformer_state,
-                command_buffer,
-            )?;
-            if let Some(read) = ngram_read.take() {
-                model
-                    .decoder
-                    .finish_ngram_read(&mut model_state.transformer_state, read)
-                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+            for until in prefill_breaks(model.decoder.transformer().cache_step_count(), tokens.len()) {
+                pass = model.decoder.encode_prefill_until(
+                    pass,
+                    until,
+                    &batch_dim,
+                    &mut model_state.transformer_state,
+                    command_buffer,
+                )?;
+                if let Some(read) = ngram_read.take() {
+                    model
+                        .decoder
+                        .finish_ngram_read(&mut model_state.transformer_state, read)
+                        .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+                }
+                let next = model
+                    .engine
+                    .context
+                    .create_command_buffer(Some("prefill (continued)"), Some(allocation_pool.clone()))
+                    .map_err(LanguageModelStreamError::Backend)?;
+                drop(token_ids);
+                let pending =
+                    mem::replace(command_buffer, record(next, options.timestamps.as_ref())).end_encoding().submit();
+                wait(pending.yield_while_waiting(), options.timestamps.as_ref())
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?;
+                model.batcher.pause_for_decode(started.elapsed()).await;
+                *started = std::time::Instant::now();
+                token_ids = command_buffer
+                    .allocate_constant_from_slice(&tokens_u32)
+                    .map_err(LanguageModelStreamError::Backend)?;
             }
-            let next = model
-                .engine
-                .context
-                .create_command_buffer(Some("prefill (second half)"), Some(allocation_pool.clone()))
-                .map_err(LanguageModelStreamError::Backend)?;
-            drop(token_ids);
-            let pending =
-                mem::replace(command_buffer, record(next, options.timestamps.as_ref())).end_encoding().submit();
-            wait(pending.yield_while_waiting(), options.timestamps.as_ref())
-                .await
-                .map_err(LanguageModelStreamError::Backend)?;
-            model.batcher.pause_for_decode(started.elapsed()).await;
-            *started = std::time::Instant::now();
-            token_ids =
-                command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
         }
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");

@@ -19,6 +19,9 @@ pub use crate::{
 
 mod stream;
 
+/// Only unshared text can use a larger batch than the checkpoint stride.
+pub(super) const FAST_PREFILL_BLOCK: usize = 4 * shoji::traits::backend::chat_token::PREFILL_BLOCK;
+
 #[derive(Clone, Copy)]
 pub enum LanguageModelInput<'a> {
     Image {

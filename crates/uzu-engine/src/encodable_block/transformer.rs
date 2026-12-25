@@ -669,22 +669,12 @@ impl<B: Backend> Transformer<B> {
         self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
-    // Preserve the token batch when sharing the GPU. Splitting token rows
-    // can change expert routing, even for greedy generation.
     #[cfg(backend = "metal")]
-    pub(super) fn encode_prefill_half(
-        &self,
-        pass: TransformerPass<B>,
-        per_layer_inputs: Option<impl BufferRef<B>>,
-        batch_dim: &BatchTopology<B>,
-        state: &mut TransformerState<B>,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
-        let until = self.schedule.cache_steps.len() / 2;
-        self.encode_steps(pass, until, per_layer_inputs, batch_dim, Some(state), command_buffer)
+    pub(crate) fn cache_step_count(&self) -> usize {
+        self.schedule.cache_steps.len()
     }
 
-    fn encode_steps(
+    pub(super) fn encode_steps(
         &self,
         pass: TransformerPass<B>,
         until: usize,

@@ -75,7 +75,7 @@ fn next_logits(
 #[uzu_test]
 #[ignore]
 fn snapshot_restores_accepted_state() {
-    check_accepted_state(3075, 4096);
+    check_accepted_state(4099, 6144);
 }
 
 #[uzu_test]
@@ -221,10 +221,11 @@ fn scheduled_prefill_preserves_state_while_decode_is_active() {
     let engine = block_on(Engine::<Metal>::new()).unwrap();
     let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
     assert!(model.decoder.has_ngram_embeddings() && model.speculator.is_some());
-    // Exercise both skipped and retained draft rows, plus a partial final block.
-    let prompt = (0..3075).map(|i| 100 + i % 71).collect::<Vec<u64>>();
+    // Two full blocks exercise skipped and retained draft rows. The partial
+    // sampling block also yields and must resume without changing the logits.
+    let prompt = (0..5635).map(|i| 100 + i % 71).collect::<Vec<u64>>();
     let run = || {
-        let mut state = model.create_empty_state(Some(4096), 42).unwrap();
+        let mut state = model.create_empty_state(Some(6144), 42).unwrap();
         let ids = turn(&runtime, &model, &mut state, &prompt);
         let mut bytes = Vec::new();
         model.write_snapshot(&mut state, &mut bytes).unwrap();
