@@ -71,11 +71,11 @@ mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 8080
 It exposes the following endpoints, available both at the root and under `/v1`:
 
 - `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
-- `GET /v1/models` — lists the loaded model.
+- `GET /v1/models` — lists the available model IDs.
 
-OpenAI and Anthropic chat requests accept any nonempty model ID. Replies and streaming events use the ID from the request.
+Without adapters, OpenAI and Anthropic chat requests accept any nonempty model ID. Replies and streaming events use the ID from the request.
 If an OpenAI request omits the ID or leaves it blank, the reply uses the loaded model name.
-The server always runs the model you selected at startup.
+Use the [Pi and Hermes adapters](#pi-and-hermes-adapters-for-qwen4) to select weights by model ID.
 
 For OpenAI tool calls, the server checks each function name against the tools selected for the current request.
 `tool_choice: "none"` disables all tools. A named choice permits only that function.
@@ -93,6 +93,38 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
+
+### Pi and Hermes adapters for Qwen4
+
+Use Qwen4-35B-A3B-M on Apple silicon with macOS and Metal.
+Use one or both local adapters from Harness Hub. Download [Pi](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted) or [Hermes](https://huggingface.co/harness-hub/Qwen4-35B-A3B-hermes-adapted).
+Each directory must contain `adapter_config.json` and `adapter_model.safetensors`.
+The server checks each adapter at startup. An incompatible adapter prevents startup.
+
+```bash
+model="$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M"
+mirai server --model "$model" --permission-model "$model" \
+    --pi-lora "$HOME/.cache/uzu/adapters/qwen4-pi" \
+    --hermes-lora "$HOME/.cache/uzu/adapters/qwen4-hermes" \
+    --host 127.0.0.1 --port 8000 --max-parallel 3 --seed 42
+```
+
+Run `curl http://127.0.0.1:8000/v1/models` in another terminal.
+Use the first ID for the base model. Set the request field `model` to `qwen4-pi` for Pi or `qwen4-hermes` for Hermes.
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model":"qwen4-pi","messages":[{"role":"user","content":"Reply with only the word OK."}],"temperature":0,"enable_thinking":false,"max_tokens":32}'
+```
+
+Use the same IDs for `/v1/messages` and `/v1/messages/count_tokens`.
+Anthropic requests require a model ID. OpenAI requests can omit it or leave it blank to select the base model.
+With either adapter enabled, the server rejects unknown IDs with HTTP 400 before it queues or streams the request.
+
+All IDs share the base weights, the configured draft, the queue and the cache budget.
+Each adapter has separate conversation and prompt caches. In this example, the permission reviewer always uses the base model.
+Restart the server to change an adapter.
 
 ### Parallel chat requests
 

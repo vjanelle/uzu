@@ -22,13 +22,13 @@ use tokio::sync::mpsc;
 use uzu::session::chat::{ChatSessionError, ChatSessionStreamChunk};
 
 use super::{
-    ChatState,
+    ChatState, ServerState,
     chat_completions::cancel_and_drain,
     chat_tool_calls::withhold_stream_text,
     dashboard::{Api, Dashboard, Turn},
-    pool::Lease,
+    pool::Admission,
     request_info::RequestInfo,
-    state::{ChatSlot, response_bytes},
+    state::{Adapter, ChatSlot, response_bytes},
     web_search::{SearchProvider, SearchRequest},
 };
 use input::Input;
@@ -56,8 +56,9 @@ fn invalid(detail: String) -> Error {
 async fn parse(
     body: Data<'_>,
     chat: &ChatState,
+    models: &ServerState,
     count: bool,
-) -> Result<Input, Error> {
+) -> Result<(Input, Option<Arc<Adapter>>), Error> {
     let bytes = body.open(ByteUnit::Mebibyte(64)).into_bytes().await.map_err(|e| invalid(e.to_string()))?;
     if !bytes.is_complete() {
         return Err(Custom(
@@ -67,6 +68,7 @@ async fn parse(
     }
     let value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
     let mut input = Input::parse(value, chat.thinking_support, count).map_err(invalid)?;
+    let adapter = models.resolve(&input.model).map_err(invalid)?;
     if !count
         && let Some(review::Review::DangerousToolUse {
             request_json,
@@ -77,38 +79,40 @@ async fn parse(
         // Preserve unknown client fields and the exact order and spelling of the JSON.
         *request_json = Some(String::from_utf8(bytes.into_inner()).map_err(|e| invalid(e.to_string()))?);
     }
-    Ok(input)
+    Ok((input, adapter))
 }
 
 #[post("/messages/count_tokens", format = "json", data = "<body>")]
 pub async fn count_tokens(
     body: Data<'_>,
+    models: &State<ServerState>,
     chat: &State<ChatState>,
     _info: &RequestInfo,
 ) -> Result<(ContentType, ByteStream<impl Stream<Item = Vec<u8>> + Send>), Error> {
-    let input = parse(body, chat, true).await?;
-    let mut reservation = chat.pool.reserve().ok_or_else(overloaded)?;
+    let (input, adapter) = parse(body, chat, models, true).await?;
+    let mut reservation = chat.pool.admit().ok_or_else(overloaded)?;
     // Reject unsupported models before a queued response commits HTTP 200.
     if !chat.supports_token_count {
         return Err(invalid(ChatSessionError::UnsupportedModel {}.to_string()));
     }
     let (sender, rx) = mpsc::unbounded_channel();
-    let count = async move |slot: Lease<ChatSlot>| {
+    let count = async move |admission: Admission<ChatSlot>| {
+        let slot = admission.any_chat(adapter.as_deref());
         let count = slot.session().await?.count_input_tokens(&input.messages).await?;
         Ok::<_, ChatSessionError>(json!({"input_tokens":count}))
     };
-    if let Some(slot) = reservation.as_mut().now_or_never() {
+    if let Some(admission) = reservation.as_mut().now_or_never() {
         // Preserve the HTTP error status when the result is available before streaming.
-        let value = count(slot).await.map_err(|e| invalid(e.to_string()))?;
+        let value = count(admission).await.map_err(|e| invalid(e.to_string()))?;
         let _ = sender.send(value.to_string().into_bytes());
     } else {
         tokio::spawn(async move {
-            let slot = tokio::select! {
+            let admission = tokio::select! {
                 biased;
                 () = sender.closed() => return,
-                slot = reservation => slot,
+                admission = reservation => admission,
             };
-            let value = count(slot).await.unwrap_or_else(|e| invalid(e.to_string()).1.into_inner());
+            let value = count(admission).await.unwrap_or_else(|e| invalid(e.to_string()).1.into_inner());
             let _ = sender.send(value.to_string().into_bytes());
         });
     }
@@ -118,13 +122,14 @@ pub async fn count_tokens(
 #[post("/messages", format = "json", data = "<body>")]
 pub async fn messages(
     body: Data<'_>,
+    models: &State<ServerState>,
     chat: &State<ChatState>,
     info: &RequestInfo,
     reviewer: &State<Option<Reviewer>>,
     search_provider: &State<Option<Arc<dyn SearchProvider>>>,
     dashboard: &State<Dashboard>,
 ) -> Result<(ContentType, ByteStream<impl Stream<Item = Vec<u8>> + Send>), Error> {
-    let mut input = parse(body, chat, false).await?;
+    let (mut input, adapter) = parse(body, chat, models, false).await?;
     let search = match input.search.take() {
         Some(search) => {
             let provider = search_provider
@@ -157,7 +162,11 @@ pub async fn messages(
     let history = reviewer
         .as_ref()
         .filter(|_| search.is_none())
-        .map(|r| r.history.begin(input.session.as_deref(), input.review.as_ref(), &input.messages))
+        .map(|r| {
+            // An adapter must never inherit permission evidence from a different model.
+            let scoped = input.session.as_ref().zip(adapter.as_ref()).map(|(session, a)| format!("{}:{session}", a.id));
+            r.history.begin(scoped.as_deref().or(input.session.as_deref()), input.review.as_ref(), &input.messages)
+        })
         .unwrap_or_default();
     tokio::spawn(async move {
         let admission = tokio::select! {
@@ -176,6 +185,7 @@ pub async fn messages(
             prefix_cache,
             Api::Anthropic,
             routing.as_deref(),
+            adapter.as_deref(),
         );
         let mut turn = turn;
         turn.cache = Some(cache);
@@ -234,7 +244,7 @@ async fn generate(
         return Ok(());
     }
     out.start(&input.model);
-    turn.share_prompt(session);
+    turn.share_prompt(session, slot.digest());
     let stream = session.reply_with_stream(messages, input.config.clone()).await;
     let mut last = None;
     loop {

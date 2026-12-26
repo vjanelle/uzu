@@ -38,6 +38,12 @@ enum Commands {
         /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
         #[arg(long, value_name = "MODEL")]
         model: String,
+        /// Load the local Pi adapter for qwen4-pi.
+        #[arg(long, value_name = "DIR")]
+        pi_lora: Option<std::path::PathBuf>,
+        /// Load the local Hermes adapter for qwen4-hermes.
+        #[arg(long, value_name = "DIR")]
+        hermes_lora: Option<std::path::PathBuf>,
         /// Local chat or decision model for Claude Code auto mode. Repeat --model's value to share weights.
         #[arg(long)]
         permission_model: Option<String>,
@@ -115,6 +121,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Commands::ListModels) => interactive::run_list_models().await?,
         Some(Commands::Server {
             model,
+            pi_lora,
+            hermes_lora,
             port,
             host,
             max_parallel,
@@ -134,6 +142,8 @@ async fn run(cli: Cli) -> Result<()> {
         }) => {
             server::run_server(
                 model,
+                pi_lora,
+                hermes_lora,
                 host,
                 port,
                 max_parallel.get(),

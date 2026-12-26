@@ -115,12 +115,19 @@ fn chat_cli_accepts_no_waiting_but_requires_active_capacity() {
     assert!(parse(&["--queue-depth", "-1"]).is_err());
 }
 
+#[test]
+fn chat_cli_accepts_both_lora_directories() {
+    use crate::Cli;
+    use clap::Parser;
+    Cli::try_parse_from(["cli", "server", "--model", "local", "--pi-lora", "pi", "--hermes-lora", "hermes"]).unwrap();
+}
+
 #[tokio::test]
 async fn idle_budget_is_independent_of_admission_and_evicts_by_last_use() {
     use std::sync::OnceLock;
     let pool = Pool::with_cache(1, 1, 10, |slot: &OnceLock<usize>| slot.get().copied(), OnceLock::new).unwrap();
     let put = async |size| {
-        let slot = pool.admit().unwrap().await.lease(|_| None::<()>);
+        let slot = pool.admit().unwrap().await.lease(|_| None::<()>, |_| {});
         slot.set(size).unwrap();
     };
     put(2).await;
@@ -128,13 +135,13 @@ async fn idle_budget_is_independent_of_admission_and_evicts_by_last_use() {
     put(4).await;
     let stats = pool.cache_stats();
     assert_eq!((stats.idle, stats.bytes, stats.evictions), (3, 9, 0));
-    let active = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()));
+    let active = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()), |_| {});
     assert_eq!(pool.cache_stats().bytes, 7);
     let mut waiting = pool.admit().unwrap();
     assert!(waiting.as_mut().now_or_never().is_none());
     assert!(pool.admit().is_none());
     drop(active);
-    let next = waiting.await.lease(|_| None::<()>);
+    let next = waiting.await.lease(|_| None::<()>, |_| {});
     next.set(6).unwrap();
     drop(next);
     // Only the most recently used entry (2) and the new one (6) fit.
@@ -143,7 +150,7 @@ async fn idle_budget_is_independent_of_admission_and_evicts_by_last_use() {
     put(11).await;
     let stats = pool.cache_stats();
     assert_eq!((stats.idle, stats.bytes, stats.evictions), (2, 8, 3));
-    let kept = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()));
+    let kept = pool.admit().unwrap().await.lease(|slot| (slot.get() == Some(&2)).then_some(()), |_| {});
     assert_eq!(kept.get(), Some(&2));
 }
 
@@ -192,6 +199,17 @@ pub(in crate::server) async fn test_client(
     routing: Option<Arc<crate::server::disk_cache::identity::Routing>>,
     thinking_support: ThinkingSupport,
 ) -> Client {
+    client_with_adapters(pool, reviewer, supports_token_count, routing, thinking_support, Vec::new()).await
+}
+
+async fn client_with_adapters(
+    pool: Arc<Pool<ChatSlot>>,
+    reviewer: Option<anthropic::Reviewer>,
+    supports_token_count: bool,
+    routing: Option<Arc<crate::server::disk_cache::identity::Routing>>,
+    thinking_support: ThinkingSupport,
+    adapters: Vec<Arc<crate::server::state::Adapter>>,
+) -> Client {
     let server = rocket::build()
         .manage(ChatState {
             shared: None,
@@ -205,6 +223,7 @@ pub(in crate::server) async fn test_client(
         })
         .manage(ServerState {
             model_name: "local".into(),
+            adapters,
         })
         .manage(dashboard::Dashboard::new("local".into(), None, true, false))
         .manage(reviewer)
@@ -324,6 +343,7 @@ mod isolation {
 
     #[derive(Default, Clone)]
     struct Echo {
+        answer: Option<&'static str>,
         reviews: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     }
     impl Backend for Echo {
@@ -418,7 +438,7 @@ mod isolation {
                 }
                 Ok(chat_message::Output {
                     reasoning: Some("stored reasoning".into()),
-                    text: input[0].text(),
+                    text: self.answer.map(str::to_owned).or_else(|| input[0].text()),
                     finish_reason: Some(ChatReplyFinishReason::Stop),
                     ..Default::default()
                 })
@@ -453,6 +473,110 @@ mod isolation {
         ChatInstance::new(Arc::new(backend), Default::default(), model, None).await.unwrap()
     }
 
+    async fn lora_client(pool: Arc<Pool<ChatSlot>>) -> Client {
+        let mut adapters = Vec::new();
+        for (id, digest) in [("qwen4-pi", [1; 32]), ("qwen4-hermes", [2; 32])] {
+            let instance = instance(Echo {
+                answer: Some(id),
+                ..Default::default()
+            })
+            .await;
+            adapters.push(Arc::new(crate::server::state::Adapter {
+                id,
+                digest,
+                instance,
+            }));
+        }
+        client_with_adapters(pool, None, true, None, ThinkingSupport::Unsupported, adapters).await
+    }
+
+    #[tokio::test]
+    async fn lora_discovery_and_openai_fallback() {
+        let client = lora_client(pool(2, 0).await).await;
+        let models = client.get("/v1/models").dispatch().await.into_json::<Value>().await.unwrap();
+        let ids: Vec<_> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        let base = "local";
+        assert_eq!(ids, [base, "qwen4-pi", "qwen4-hermes"]);
+        for requested in [None, Some(" "), Some(base), Some("qwen4-pi"), Some("qwen4-hermes")] {
+            let mut body = json!({"messages":[{"role":"user","content":"hello"}]});
+            if let Some(id) = requested {
+                body["model"] = json!(id);
+            }
+            let response = client.post("/v1/chat/completions").json(&body).dispatch().await;
+            let reply = response.into_json::<Value>().await.unwrap();
+            let model = requested.filter(|id| *id != " ").unwrap_or(base);
+            assert_eq!(reply["model"], model);
+            assert_eq!(
+                reply["choices"][0]["message"]["content"],
+                if model == base {
+                    "hello"
+                } else {
+                    model
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lora_unknown_model_fails_before_admission() {
+        let pool = pool(1, 0).await;
+        let _full = pool.admit().unwrap();
+        let client = lora_client(pool).await;
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+            let mut body = json!({"model":"/tmp/unknown","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hello"}]});
+            let response = client.post(path).json(&body).dispatch().await;
+            assert_eq!(response.status(), Status::BadRequest, "{path}");
+            assert_eq!(response.into_json::<Value>().await.unwrap()["error"]["type"], "invalid_request_error");
+            body["model"] = json!("qwen4-pi");
+            assert_eq!(client.post(path).json(&body).dispatch().await.status(), Status::TooManyRequests);
+        }
+    }
+
+    #[tokio::test]
+    async fn lora_token_count_and_disabled_cache_select_the_requested_instance() {
+        let pool = pool(2, 0).await;
+        let client = lora_client(pool.clone()).await;
+        let state = client.rocket().state::<ServerState>().unwrap();
+        let pi = state.resolve("qwen4-pi").unwrap().unwrap();
+        let hermes = state.resolve("qwen4-hermes").unwrap().unwrap();
+        for adapter in [&pi, &hermes] {
+            let (slot, _) = pool.admit().unwrap().await.chat(&[], None, false, Some(adapter));
+            assert_eq!(slot.digest(), Some(adapter.digest));
+        }
+        // A count may borrow an idle slot only when it uses the requested weights.
+        for adapter in [&pi, &hermes] {
+            let slot = pool.admit().unwrap().await.any_chat(Some(adapter));
+            assert_eq!(slot.digest(), Some(adapter.digest));
+        }
+        assert_eq!(pool.cache_stats().evictions, 0);
+    }
+
+    #[tokio::test]
+    async fn lora_same_session_keeps_each_models_history_without_disk() {
+        let pool = pool(3, 0).await;
+        let client = lora_client(pool.clone()).await;
+        let mut body = json!({"model":"local","max_tokens":32,
+            "metadata":{"user_id":json!({"session_id":"147b2536-af10-4d76-9a1b-dfc8fd8932f1"}).to_string()},
+            "messages":[{"role":"user","content":"hello"}]});
+        let send = async |body: &Value| {
+            let response = client.post("/v1/messages").json(body).dispatch().await;
+            assert_eq!(response.status(), Status::Ok);
+            let reply = response.into_json::<Value>().await.unwrap();
+            assert_eq!(reply["model"], body["model"]);
+            reply["content"].as_array().unwrap().iter().find(|b| b["type"] == "text").unwrap()["text"].clone()
+        };
+        assert_eq!(send(&body).await, "hello");
+        body["messages"] = json!([{"role":"user","content":"hello"},{"role":"assistant","content":"hello"},{"role":"user","content":"next"}]);
+        for id in ["qwen4-pi", "qwen4-hermes"] {
+            body["model"] = json!(id);
+            assert_eq!(send(&body).await, id);
+        }
+        assert_eq!(pool.cache_stats().idle, 3);
+        body["model"] = json!("local");
+        send(&body).await;
+        assert_eq!(pool.cache_stats().evictions, 0, "base continuation should reuse the original slot");
+    }
+
     #[tokio::test]
     async fn disconnect_during_review_keeps_running_inference_but_stops_later_checks_and_history() {
         use uzu::engine::{Engine, EngineConfig};
@@ -461,6 +585,7 @@ mod isolation {
         let (send, mut reviews) = mpsc::unbounded_channel();
         let model = instance(Echo {
             reviews: Some(send),
+            ..Default::default()
         })
         .await;
         let judge = anthropic::Authorizer::chat(model.clone(), ThinkingSupport::Unsupported, false).unwrap();
@@ -696,7 +821,7 @@ mod isolation {
         let chat_pool = Pool::with_cache(1, 0, 3, |_| Some(1), move || ChatSlot::new(backend.clone(), false)).unwrap();
         let id = Some("same session");
         let route = async |messages: &[ChatMessage]| {
-            chat_pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&routing))
+            chat_pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&routing), None)
         };
         let start = vec![ChatMessage::user().with_text("start".into())];
         let (slot, _) = route(&start).await;
@@ -714,6 +839,18 @@ mod isolation {
         let (slot, status) = route(&incoming).await;
         assert!(status == CacheStatus::Matched && slot.disk_candidate().is_none());
         drop(slot);
+        // Neither the base slot nor its disk entry can resume this adapter.
+        let pi = crate::server::state::Adapter {
+            id: "qwen4-pi",
+            instance: instance(Echo::default()).await,
+            digest: [7; 32],
+        };
+        let (adapted, status) =
+            chat_pool.admit().unwrap().await.route(&incoming, id, true, Api::Anthropic, Some(&routing), Some(&pi));
+        assert!(status == CacheStatus::NoIdleMatch);
+        assert!(adapted.disk_candidate().is_none());
+        assert_eq!(adapted.digest(), Some(pi.digest));
+        drop(adapted);
         let mut second = saved.clone();
         second[1] = ChatMessage::assistant().with_reasoning("different".into()).with_text("start".into());
         let disk_key = history.key(&second, &key.namespace).unwrap();
@@ -735,7 +872,11 @@ mod isolation {
         drop(miss);
         drop(pin);
         let empty = pool(1, 0).await;
-        let (fresh, _) = empty.admit().unwrap().await.route(&incoming, id, true, Api::Anthropic, Some(&routing));
+        let (adapted, _) =
+            empty.admit().unwrap().await.route(&incoming, id, true, Api::Anthropic, Some(&routing), Some(&pi));
+        assert!(adapted.disk_candidate().is_none());
+        drop(adapted);
+        let (fresh, _) = empty.admit().unwrap().await.route(&incoming, id, true, Api::Anthropic, Some(&routing), None);
         assert!(fresh.disk_candidate() == Some((key.namespace, file_id)));
         assert!(!history.matches_candidate(&incoming, id, &saved, disk_key));
         assert!(history.matches_candidate(&incoming, id, &second, disk_key));
@@ -757,7 +898,7 @@ mod isolation {
         let mut branches = Vec::new();
         for text in ["first", "second", "third"] {
             let prompt = vec![user(text)];
-            let (slot, status) = pending.await.chat(&prompt, session_id, true);
+            let (slot, status) = pending.await.chat(&prompt, session_id, true, None);
             assert!(
                 status
                     == if branches.is_empty() {
@@ -776,7 +917,7 @@ mod isolation {
         }
         drop(pending);
         for messages in branches {
-            let (slot, status) = pool.admit().unwrap().await.chat(&messages, session_id, true);
+            let (slot, status) = pool.admit().unwrap().await.chat(&messages, session_id, true, None);
             assert!(status == CacheStatus::Matched);
             let (_, input) = slot.prepare_chat(messages, session_id, true).await.unwrap();
             assert_eq!(input, [user("continue")]);
@@ -816,7 +957,7 @@ mod isolation {
         for (old, new) in [(Some("A"), Some("B")), (Some("A"), None), (None, Some("B"))] {
             let pool = pool(1, 0).await;
             let first = vec![ChatMessage::user().with_text("same".into())];
-            let (slot, _) = pool.admit().unwrap().await.chat(&first, old, true);
+            let (slot, _) = pool.admit().unwrap().await.chat(&first, old, true, None);
             let (session, input) = slot.prepare_chat(first.clone(), old, true).await.unwrap();
             let reply = session.reply(input, Default::default()).await.unwrap();
             assert!(reply[0].message.reasoning().is_some());
@@ -824,7 +965,7 @@ mod isolation {
             let mut more = first;
             more.push(ChatMessage::assistant().with_text("same".into()));
             more.push(ChatMessage::user().with_text("more".into()));
-            let (slot, _) = pool.admit().unwrap().await.chat(&more, new, true);
+            let (slot, _) = pool.admit().unwrap().await.chat(&more, new, true, None);
             let (session, input) = slot.prepare_chat(more.clone(), new, true).await.unwrap();
             assert_eq!(input, more);
             assert!(session.messages().await.is_empty());
@@ -835,12 +976,12 @@ mod isolation {
     async fn busy_match_does_not_block_and_a_miss_replaces_the_oldest_idle_slot() {
         let pool = pool(2, 0).await;
         let user = |text: &str| ChatMessage::user().with_text(text.into());
-        let (a, _) = pool.admit().unwrap().await.chat(&[user("A")], None, true);
+        let (a, _) = pool.admit().unwrap().await.chat(&[user("A")], None, true, None);
         let session = a.session().await.unwrap();
         session.reply(vec![user("A")], Default::default()).await.unwrap();
         let mut more = session.messages().await;
         more.push(user("more"));
-        let (b, _) = pool.admit().unwrap().now_or_never().unwrap().chat(&more, None, true);
+        let (b, _) = pool.admit().unwrap().now_or_never().unwrap().chat(&more, None, true, None);
         b.session().await.unwrap().reply(more, Default::default()).await.unwrap();
         assert!(!Arc::ptr_eq(&a.review, &b.review));
         assert!(pool.admit().is_none());
@@ -851,14 +992,14 @@ mod isolation {
         drop(b);
         drop(a);
         // Both histories match. The longer history wins even though the shorter one is more recent.
-        let (next, _) = pool.admit().unwrap().await.chat(&continuation, None, true);
+        let (next, _) = pool.admit().unwrap().await.chat(&continuation, None, true, None);
         assert!(Arc::ptr_eq(&next.review, &longer));
         drop(next);
-        let (next, _) = pool.admit().unwrap().await.chat(&[user("C")], None, true);
+        let (next, _) = pool.admit().unwrap().await.chat(&[user("C")], None, true, None);
         assert!(!Arc::ptr_eq(&next.review, &shorter));
         drop(next);
         assert_eq!(pool.cache_stats().evictions, 1);
-        let (resumed, _) = pool.admit().unwrap().await.chat(&continuation, None, true);
+        let (resumed, _) = pool.admit().unwrap().await.chat(&continuation, None, true, None);
         assert!(Arc::ptr_eq(&resumed.review, &longer));
     }
 
@@ -966,7 +1107,7 @@ async fn disk_cache_victims_leave_the_lock_before_handoff() {
     });
     current.set(Arc::downgrade(&pool)).unwrap();
     for size in [1, 1, 2, 3] {
-        let mut slot = pool.admit().unwrap().await.lease(|_| None::<()>);
+        let mut slot = pool.admit().unwrap().await.lease(|_| None::<()>, |_| {});
         slot.replace(size);
     }
     assert_eq!(*victims.lock().unwrap(), [(1, 1), (1, 1), (3, 3)]);

@@ -27,7 +27,7 @@ use crate::{
         log::{self, FileLogger, RequestLoggingFairing},
         pool::Pool,
         request_info::{ServerKey, unauthorized},
-        state::ChatSlot,
+        state::{Adapter, ChatSlot},
         web_search,
     },
 };
@@ -48,6 +48,8 @@ pub(super) fn budgets(
 
 pub async fn run_server(
     model: String,
+    pi_lora: Option<PathBuf>,
+    hermes_lora: Option<PathBuf>,
     host: String,
     port: u16,
     max_parallel: usize,
@@ -91,6 +93,14 @@ pub async fn run_server(
 
     let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
 
+    if (pi_lora.is_some() || hermes_lora.is_some())
+        && (!resolved.is_on_device()
+            || !resolved.is_chat_capable()
+            || resolved.identifier.rsplit('/').next() != Some("Qwen4-35B-A3B-M"))
+    {
+        bail!("--pi-lora and --hermes-lora require a local Qwen4-35B-A3B-M chat model");
+    }
+
     if permission_model.is_some() && !resolved.is_chat_capable() {
         bail!("--permission-model requires a chat server");
     }
@@ -123,10 +133,11 @@ pub async fn run_server(
     let rocket = rocket::custom(config)
         .manage(server_key)
         .register("/", rocket::catchers![unauthorized])
-        .manage(ServerState {
-            model_name: model_name.clone(),
-        })
         .attach(RequestLoggingFairing);
+    let mut models = ServerState {
+        model_name: model_name.clone(),
+        adapters: Vec::new(),
+    };
 
     let (rocket, title, details) = if resolved.specializations.contains(&ModelSpecialization::Decision {}) {
         let session = engine.decision(resolved).await.context("Failed to create decision session")?;
@@ -167,6 +178,19 @@ pub async fn run_server(
         };
         let instance =
             engine.chat_instance(resolved.clone(), chat_config).await.context("Failed to load chat model")?;
+        for (id, path) in [("qwen4-pi", pi_lora), ("qwen4-hermes", hermes_lora)] {
+            if let Some(path) = path {
+                let adapted = instance
+                    .with_lora(&path)
+                    .with_context(|| format!("Failed to load {id} from {}", path.display()))?;
+                let digest = adapted.lora_digest().context("The backend did not identify the LoRA adapter")?;
+                models.adapters.push(Arc::new(Adapter {
+                    id,
+                    instance: adapted,
+                    digest,
+                }));
+            }
+        }
         let mut disk_metrics = dashboard::DiskMetrics {
             limit: disk_limit,
             disabled_reason: Some(if !prefix_cache {
@@ -400,7 +424,7 @@ pub async fn run_server(
         details = details,
     );
 
-    let server = rocket.launch().await.map_err(|error| anyhow::anyhow!("Server error: {error}"))?;
+    let server = rocket.manage(models).launch().await.map_err(|error| anyhow::anyhow!("Server error: {error}"))?;
     if let Some(chat) = server.state::<ChatState>() {
         chat.pool.drain().await;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -437,6 +461,8 @@ async fn disk_cache_test_server() -> Result<()> {
     anyhow::ensure!(std::path::Path::new(&model).is_dir(), "Set TEST_MODEL to a local directory");
     run_server(
         model,
+        None,
+        None,
         "127.0.0.1".into(),
         port,
         value("UZU_TEST_PARALLEL", "2").parse()?,

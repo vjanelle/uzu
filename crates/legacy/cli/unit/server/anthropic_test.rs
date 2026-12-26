@@ -205,6 +205,7 @@ async fn api_key_protects_existing_routes_and_accepts_both_client_headers() {
         rocket::build()
             .manage(ServerState {
                 model_name: "local".into(),
+                adapters: Vec::new(),
             })
             .manage(ServerKey::new(Some("test".into())).unwrap())
             .mount("/v1", rocket::routes![handle_models]),

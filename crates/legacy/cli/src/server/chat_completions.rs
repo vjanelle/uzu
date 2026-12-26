@@ -42,7 +42,7 @@ use crate::{
         pool::{Lease, Pool, Reservation},
         request_info::RequestInfo,
         request_log::RequestLog,
-        state::{ChatSlot, response_bytes},
+        state::{Adapter, ChatSlot, response_bytes},
     },
 };
 
@@ -135,7 +135,7 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
 }
 
-// Client model IDs are labels only. Both reply formats use the same loaded model.
+// Only OpenAI permits an omitted or blank ID.
 fn response_model(
     requested: Option<String>,
     loaded: &str,
@@ -852,6 +852,7 @@ pub(super) async fn cancel_and_drain(stream: &ChatSessionStream) {
 }
 
 struct OpenAIReservation {
+    adapter: Option<Arc<Adapter>>,
     admission: Reservation<ChatSlot>,
     routing: Option<Arc<Routing>>,
     invalid_echo: bool,
@@ -865,9 +866,9 @@ impl OpenAIReservation {
     ) -> (Lease<ChatSlot>, CacheStatus) {
         let admission = self.admission.await;
         if self.invalid_echo {
-            return (admission.uncached(), CacheStatus::Disabled);
+            return (admission.uncached(|slot| slot.bind(self.adapter.as_deref())), CacheStatus::Disabled);
         }
-        admission.route(messages, None, prefix_cache, Api::OpenAI, self.routing.as_deref())
+        admission.route(messages, None, prefix_cache, Api::OpenAI, self.routing.as_deref(), self.adapter.as_deref())
     }
 }
 
@@ -918,7 +919,7 @@ async fn run_blocking(
     // cannot be cancelled: racing each chunk against the channel closing
     // notices a disconnect mid-generation. Cancelling stops the backend at the
     // next token boundary and lets the session run its cancelled-turn cleanup.
-    log.turn.share_prompt(session);
+    log.turn.share_prompt(session, slot.digest());
     let stream = session.reply_with_stream(input, config).await;
     let mut final_replies = Vec::new();
     loop {
@@ -1064,7 +1065,7 @@ async fn run_stream(
         return;
     }
 
-    log.turn.share_prompt(session);
+    log.turn.share_prompt(session, slot.digest());
     let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
@@ -1274,7 +1275,7 @@ pub async fn handle_chat_completions(
     };
     tracing::debug!("--> {} {} body={}", request_info.method, request_info.uri, log_body);
 
-    let request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
+    let mut request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
         Ok(request) => request,
         Err(error) => {
             tracing::info!("rejected: {error}");
@@ -1286,6 +1287,11 @@ pub async fn handle_chat_completions(
         },
     };
 
+    let model = response_model(request.model.take(), &state.model_name);
+    let adapter = match state.resolve(&model) {
+        Ok(adapter) => adapter,
+        Err(message) => return invalid_request_response("model", "model_not_found", message),
+    };
     let created = request_info.created_at;
     let is_stream = request.stream.unwrap_or(false);
     if let Err((param, message)) = validate_sampling(&request) {
@@ -1325,6 +1331,7 @@ pub async fn handle_chat_completions(
     };
 
     let reservation = OpenAIReservation {
+        adapter,
         admission: reservation,
         routing: chat.routing.clone(),
         invalid_echo,
@@ -1345,7 +1352,6 @@ pub async fn handle_chat_completions(
         names,
         types: tool_parameter_types(request.tools.as_deref()),
     };
-    let model = response_model(request.model, &state.model_name);
 
     let id = request_info.id.as_str().to_owned();
     if is_stream {

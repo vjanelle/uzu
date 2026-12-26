@@ -206,6 +206,7 @@ impl SharedPrefixes {
         self: &Arc<Self>,
         session: &ChatSession,
         api: Api,
+        digest: Option<Digest>,
         hit: Arc<OnceLock<Hit>>,
     ) {
         let cache = self.clone();
@@ -218,20 +219,23 @@ impl SharedPrefixes {
             {
                 return Ok((0, 0));
             }
-            tokio::task::block_in_place(|| cache.prepare(api, state, tokens, tools, &hit, &|| cancel.is_cancelled()))
+            tokio::task::block_in_place(|| {
+                cache.prepare(api, digest, state, tokens, tools, &hit, &|| cancel.is_cancelled())
+            })
         });
     }
 
     fn prepare(
         &self,
         api: Api,
+        digest: Option<Digest>,
         state: &mut dyn State,
         tokens: &[u64],
         tools: usize,
         hit: &OnceLock<Hit>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<(usize, usize)> {
-        let namespace = self.namespaces[api as usize];
+        let namespace = super::state::adapter_namespace(self.namespaces[api as usize], digest);
         let tools = if tools >= BLOCK {
             tools
         } else {
@@ -411,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn lora_shared_prompts_stay_separate_without_disk() {
+        let pool = Pool::with_cache(2, 0, 200_000, ChatSlot::prepare_for_cache, || unreachable!()).unwrap();
+        let cache = SharedPrefixes::new(
+            &pool,
+            100_000,
+            None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
+            true,
+        );
+        for expected in [0, 2048] {
+            for digest in [None, Some([1; 32]), Some([2; 32])] {
+                let mut state = RecordingState::default();
+                let (_, cached) = cache
+                    .prepare(Api::OpenAI, digest, &mut state, &[1; 2048], 2048, &OnceLock::new(), &|| false)
+                    .unwrap();
+                assert_eq!(cached, expected);
+            }
+        }
+    }
+
+    #[test]
     fn short_tool_tail_does_not_merge_into_system_prefill() {
         let pool = Pool::with_cache(2, 0, 200_000, ChatSlot::prepare_for_cache, || unreachable!()).unwrap();
         let cache = SharedPrefixes::new(
@@ -422,11 +448,11 @@ mod tests {
             true,
         );
         let mut state = RecordingState::default();
-        cache.prepare(Api::OpenAI, &mut state, &[1; 6144], 6144, &OnceLock::new(), &|| false).unwrap();
+        cache.prepare(Api::OpenAI, None, &mut state, &[1; 6144], 6144, &OnceLock::new(), &|| false).unwrap();
         let mut state = RecordingState::default();
         let mut tokens = vec![1; 4910];
         tokens[3100] = 2;
-        let result = cache.prepare(Api::OpenAI, &mut state, &tokens, 3210, &OnceLock::new(), &|| false).unwrap();
+        let result = cache.prepare(Api::OpenAI, None, &mut state, &tokens, 3210, &OnceLock::new(), &|| false).unwrap();
         assert_eq!(result, (4910, 3072));
         assert_eq!(state.1, [3210, 4234, 4910]);
     }
@@ -446,7 +472,7 @@ mod tests {
             let run = |tokens: &[u64], tools| {
                 let mut state = RecordingState::default();
                 let (processed, cached) =
-                    cache.prepare(Api::OpenAI, &mut state, tokens, tools, &OnceLock::new(), &|| false).unwrap();
+                    cache.prepare(Api::OpenAI, None, &mut state, tokens, tools, &OnceLock::new(), &|| false).unwrap();
                 assert_eq!(processed, tokens.len());
                 assert!(tokens.iter().copied().eq(state.0.into_iter().map(u64::from)));
                 assert!(cache.stats().bytes <= budget);
@@ -479,7 +505,7 @@ mod tests {
         );
         let run = |token| {
             let mut state = RecordingState::default();
-            cache.prepare(Api::OpenAI, &mut state, &[token; 2048], 2048, &OnceLock::new(), &|| false).unwrap()
+            cache.prepare(Api::OpenAI, None, &mut state, &[token; 2048], 2048, &OnceLock::new(), &|| false).unwrap()
         };
         assert_eq!(run(1), (2048, 0));
         assert_eq!(run(1), (2048, 2048));

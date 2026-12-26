@@ -25,11 +25,14 @@ pub fn handle_models(
 ) -> Json<ModelsResponse> {
     Json(ModelsResponse {
         object: "list".to_string(),
-        data: vec![Model {
-            id: state.model_name.clone(),
-            object: "model".to_string(),
-            created: 0,
-            owned_by: "uzu".to_string(),
-        }],
+        data: std::iter::once(state.model_name.as_str())
+            .chain(state.adapters.iter().map(|adapter| adapter.id))
+            .map(|id| Model {
+                id: id.to_owned(),
+                object: "model".to_string(),
+                created: 0,
+                owned_by: "uzu".to_string(),
+            })
+            .collect(),
     })
 }

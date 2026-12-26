@@ -515,9 +515,10 @@ impl Turn {
     pub(super) fn share_prompt(
         &self,
         session: &uzu::session::chat::ChatSession,
+        digest: Option<[u8; 32]>,
     ) {
         if let Some(cache) = &self.shared {
-            cache.attach(session, self.api, self.shared_hit.clone());
+            cache.attach(session, self.api, digest, self.shared_hit.clone());
         }
     }
 

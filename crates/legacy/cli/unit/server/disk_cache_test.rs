@@ -1024,7 +1024,7 @@ mod lifecycle {
             &self,
             messages: &[ChatMessage],
         ) -> (crate::server::pool::Lease<ChatSlot>, CacheStatus) {
-            self.pool.admit().unwrap().await.route(messages, None, true, Api::OpenAI, Some(&self.routing))
+            self.pool.admit().unwrap().await.route(messages, None, true, Api::OpenAI, Some(&self.routing), None)
         }
 
         async fn turn(
@@ -1289,7 +1289,7 @@ mod lifecycle {
             ChatMessage::user().with_text("Question".into()),
         ];
         let lease = async |server: &Server, messages: &[ChatMessage]| {
-            server.pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&server.routing)).0
+            server.pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&server.routing), None).0
         };
         let branch = async |server: &Server, reply: &'static str| {
             *server.gates.reply.lock().unwrap() = Some(reply);

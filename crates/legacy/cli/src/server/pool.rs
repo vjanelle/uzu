@@ -176,6 +176,7 @@ impl<T: Send + 'static> Pool<T> {
         }
     }
 
+    #[cfg(test)]
     pub fn reserve(self: &Arc<Self>) -> Option<BoxFuture<'static, Lease<T>>> {
         Some(self.admit()?.map(Admission::any).boxed())
     }
@@ -207,14 +208,18 @@ impl<T: Send + 'static> Pool<T> {
 
 impl<T> Admission<T> {
     // Isolate requests whose normalized history cannot identify a cache entry.
-    pub fn uncached(self) -> Lease<T> {
-        let mut lease = self.select(|_| None);
+    pub fn uncached(
+        self,
+        init: impl FnOnce(&mut T),
+    ) -> Lease<T> {
+        let mut lease = self.select(|_| None, init);
         lease.retain = false;
         lease
     }
 
+    #[cfg(test)]
     pub fn any(self) -> Lease<T> {
-        self.lease(|_| Some(()))
+        self.lease(|_| Some(()), |_| {})
     }
 
     // A miss needs a fresh session. The next queued request may still need the
@@ -222,16 +227,25 @@ impl<T> Admission<T> {
     pub fn lease<K: Ord>(
         self,
         mut rank: impl FnMut(&T) -> Option<K>,
+        init: impl FnOnce(&mut T),
     ) -> Lease<T> {
-        self.select(|idle| {
-            idle.iter().enumerate().filter_map(|(i, (slot, _))| rank(slot).map(|key| (key, i))).max().map(|(_, i)| i)
-        })
+        self.select(
+            |idle| {
+                idle.iter()
+                    .enumerate()
+                    .filter_map(|(i, (slot, _))| rank(slot).map(|key| (key, i)))
+                    .max()
+                    .map(|(_, i)| i)
+            },
+            init,
+        )
     }
 
     // The selector can check all idle branches before it chooses a slot.
     pub(super) fn select(
         self,
         select: impl FnOnce(&[(T, usize)]) -> Option<usize>,
+        init: impl FnOnce(&mut T),
     ) -> Lease<T> {
         let idle = {
             let mut slots = self.pool.slots.lock().unwrap();
@@ -241,7 +255,11 @@ impl<T> Admission<T> {
                 value
             })
         };
-        let value = idle.unwrap_or_else(|| (self.pool.create)());
+        let value = idle.unwrap_or_else(|| {
+            let mut slot = (self.pool.create)();
+            init(&mut slot);
+            slot
+        });
         Lease {
             admission: Arc::new(self),
             value: Some(value),

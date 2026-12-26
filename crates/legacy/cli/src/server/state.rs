@@ -19,8 +19,41 @@ use super::{
     pool::{Admission, Lease},
 };
 
+pub(super) struct Adapter {
+    pub id: &'static str,
+    pub instance: ChatInstance,
+    pub digest: [u8; 32],
+}
+
 pub struct ServerState {
     pub model_name: String,
+    pub(super) adapters: Vec<Arc<Adapter>>,
+}
+
+impl ServerState {
+    pub(super) fn resolve(
+        &self,
+        model: &str,
+    ) -> Result<Option<Arc<Adapter>>, String> {
+        if self.adapters.is_empty() || model == self.model_name {
+            return Ok(None);
+        }
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.id == model)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "Unknown model ID. Select a model from /v1/models.".into())
+    }
+}
+
+// Keep existing base entries valid. Both conversation and instruction keys
+// already identify the API. Add the adapter even when disk caching is off.
+pub(super) fn adapter_namespace(
+    base: [u8; 32],
+    digest: Option<[u8; 32]>,
+) -> [u8; 32] {
+    digest.map_or(base, |digest| *blake3::keyed_hash(&base, &digest).as_bytes())
 }
 
 struct Route {
@@ -39,6 +72,7 @@ pub(super) struct ChatSlot {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pending: Option<super::disk_cache::Pending>,
     instance: ChatInstance,
+    digest: Option<[u8; 32]>,
     measure_energy: bool,
     chat: OnceCell<ChatSession>,
     session_id: StdMutex<Option<String>>,
@@ -56,6 +90,7 @@ impl ChatSlot {
             disk: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pending: None,
+            digest: instance.lora_digest(),
             instance,
             measure_energy,
             chat: OnceCell::new(),
@@ -83,6 +118,21 @@ impl ChatSlot {
         }
     }
 
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        self.digest
+    }
+
+    // The pool calls this only on a miss, before the first session exists.
+    pub fn bind(
+        &mut self,
+        adapter: Option<&Adapter>,
+    ) {
+        if let Some(adapter) = adapter {
+            self.instance = adapter.instance.clone();
+            self.digest = Some(adapter.digest);
+        }
+    }
+
     pub fn ready_key(&self) -> Option<HistoryKey> {
         self.route.lock().unwrap().as_ref()?.ready
     }
@@ -98,6 +148,7 @@ impl ChatSlot {
     ) -> Self {
         let mut fresh = Self::new(self.instance.clone(), self.measure_energy);
         fresh.disk = self.disk.clone();
+        fresh.digest = self.digest;
         let (namespace, id) = self.disk_candidate().unwrap();
         *fresh.route.lock().unwrap() = Some(Route {
             namespace,
@@ -295,37 +346,41 @@ impl Admission<ChatSlot> {
         prefix_cache: bool,
         api: Api,
         routing: Option<&Routing>,
+        adapter: Option<&Adapter>,
     ) -> (Lease<ChatSlot>, CacheStatus) {
         let Some(routing) = routing.filter(|_| prefix_cache) else {
-            return self.chat(messages, session_id, prefix_cache);
+            return self.chat(messages, session_id, prefix_cache, adapter);
         };
         if messages
             .iter()
             .flat_map(|m| &m.content)
             .any(|b| matches!(b, ChatContentBlock::Image { .. } | ChatContentBlock::Audio { .. }))
         {
-            return self.chat(messages, session_id, prefix_cache);
+            return self.chat(messages, session_id, prefix_cache, adapter);
         }
-        let namespace = routing.namespace(api);
+        let namespace = adapter_namespace(routing.namespace(api), adapter.map(|a| a.digest));
         let mut candidates = Candidates::new(messages, session_id, &namespace);
         let mut status = CacheStatus::NoIdleMatch;
-        let slot = self.select(|idle| {
-            // Only fixed-size keys are inspected while the idle pool is locked.
-            routing.include_disk(&mut candidates);
-            for (slot, _) in idle {
-                if let Some(key) = slot.ready_key() {
-                    candidates.ram(key);
+        let slot = self.select(
+            |idle| {
+                // Only fixed-size keys are inspected while the idle pool is locked.
+                routing.include_disk(&mut candidates);
+                for (slot, _) in idle {
+                    if let Some(key) = slot.ready_key() {
+                        candidates.ram(key);
+                    }
                 }
-            }
-            idle.iter()
-                .enumerate()
-                .filter_map(|(i, (slot, _))| {
-                    let key = slot.ready_key()?;
-                    candidates.accepts(key).then_some((key.message_count, i))
-                })
-                .max()
-                .map(|(_, i)| i)
-        });
+                idle.iter()
+                    .enumerate()
+                    .filter_map(|(i, (slot, _))| {
+                        let key = slot.ready_key()?;
+                        candidates.accepts(key).then_some((key.message_count, i))
+                    })
+                    .max()
+                    .map(|(_, i)| i)
+            },
+            |slot| slot.bind(adapter),
+        );
         if slot.capturing() {
             status = CacheStatus::Matched;
         } else {
@@ -340,34 +395,49 @@ impl Admission<ChatSlot> {
         (slot, status)
     }
 
+    pub fn any_chat(
+        self,
+        adapter: Option<&Adapter>,
+    ) -> Lease<ChatSlot> {
+        let digest = adapter.map(|a| a.digest);
+        self.lease(|slot| (slot.digest == digest).then_some(()), |slot| slot.bind(adapter))
+    }
+
     pub fn chat(
         self,
         messages: &[ChatMessage],
         session_id: Option<&str>,
         prefix_cache: bool,
+        adapter: Option<&Adapter>,
     ) -> (Lease<ChatSlot>, CacheStatus) {
         if !prefix_cache {
-            return (self.any(), CacheStatus::Disabled);
+            return (self.any_chat(adapter), CacheStatus::Disabled);
         }
         // A session ID is a routing hint. Multiple branches can share one ID.
         // Only a complete prefix may consume an existing conversation.
         let mut status = CacheStatus::NoIdleMatch;
-        let slot = self.lease(|slot| {
-            if slot.capturing() || slot.session_id.lock().unwrap().as_deref() != session_id {
-                return None;
-            }
-            slot.chat.get()?.try_with_messages(|history| {
-                if extends_history(messages, history) {
-                    status = CacheStatus::Matched;
-                    Some(history.len())
-                } else {
-                    if !history.is_empty() && session_id.is_some() && status != CacheStatus::Matched {
-                        status = CacheStatus::HistoryChanged;
-                    }
-                    None
+        let slot = self.lease(
+            |slot| {
+                if slot.digest != adapter.map(|a| a.digest)
+                    || slot.capturing()
+                    || slot.session_id.lock().unwrap().as_deref() != session_id
+                {
+                    return None;
                 }
-            })?
-        });
+                slot.chat.get()?.try_with_messages(|history| {
+                    if extends_history(messages, history) {
+                        status = CacheStatus::Matched;
+                        Some(history.len())
+                    } else {
+                        if !history.is_empty() && session_id.is_some() && status != CacheStatus::Matched {
+                            status = CacheStatus::HistoryChanged;
+                        }
+                        None
+                    }
+                })?
+            },
+            |slot| slot.bind(adapter),
+        );
         (slot, status)
     }
 }
