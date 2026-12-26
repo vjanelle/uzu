@@ -9,6 +9,18 @@ cargo build --release -p cli
 
 models="$HOME/.cache/uzu/models"
 chat="$models/trymirai/Qwen4-35B-A3B-M"
+
+# Use installed adapters unless the caller supplied a path for that model.
+for harness in pi hermes; do
+  adapter="$HOME/.cache/uzu/adapters/qwen4-$harness"
+  [[ -d "$adapter" ]] || continue
+  flag="--$harness-lora"
+  for arg in "$@"; do
+    [[ "$arg" == "$flag" || "$arg" == "$flag="* ]] && continue 2
+  done
+  set -- "$flag" "$adapter" "$@"
+done
+
 export MIRAI_LOG_REFUSAL_PAYLOADS="${MIRAI_LOG_REFUSAL_PAYLOADS:-1}"
 exec ./target/release/cli server \
   --model "$chat" \
