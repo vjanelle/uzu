@@ -203,6 +203,16 @@ impl HanashiEncodingImpl {
         Ok(self.tokenize_rendered(&text, sentinel.as_deref())?.len())
     }
 
+    // Every Qwen4 control token starts with '<'. Mark its origin before the
+    // template joins adjacent text blocks, which can form a token together.
+    fn literal_marker(&self) -> Option<&str> {
+        if self.qwen4 {
+            Some("<")
+        } else {
+            self.config.tokens.image_pad_token.as_deref()
+        }
+    }
+
     fn render_messages(
         &mut self,
         messages: &[ChatMessage],
@@ -217,7 +227,7 @@ impl HanashiEncodingImpl {
             bos_token,
             eos_token,
             None,
-            self.config.tokens.image_pad_token.as_deref(),
+            self.literal_marker(),
             forced_sentinel,
         )?)
     }
@@ -235,20 +245,37 @@ impl HanashiEncodingImpl {
         text: &str,
         sentinel: Option<&str>,
     ) -> Result<Vec<TokenId>, Error> {
-        let (Some(sentinel), Some(pad)) = (sentinel, self.config.tokens.image_pad_token.as_deref()) else {
+        let (Some(sentinel), Some(marker)) = (sentinel, self.literal_marker()) else {
             return self.tokenize(text);
         };
         if !text.contains(sentinel) {
             return self.tokenize(text);
         }
-        let literal_ids = self.tokenize_literal(pad)?;
-        let mut ids = Vec::new();
+
+        // Tokenize the original text once so ordinary code such as '<=' keeps
+        // its usual tokenization. Only split controls that start in message data.
+        let mut plain = String::with_capacity(text.len());
+        let mut literal_starts = Vec::new();
         for (index, piece) in text.split(sentinel).enumerate() {
             if index > 0 {
-                ids.extend_from_slice(&literal_ids);
+                literal_starts.push(plain.len());
+                plain.push_str(marker);
             }
-            if !piece.is_empty() {
-                ids.extend(self.tokenize(piece)?);
+            plain.push_str(piece);
+        }
+        let encoded = self.tokenizer.encode(plain.as_str(), false).map_err(|_| Error::UnableToEncodeText)?;
+        let mut ids = Vec::with_capacity(encoded.len());
+        for ((&id, token), &(start, _)) in encoded.get_ids().iter().zip(encoded.get_tokens()).zip(encoded.get_offsets())
+        {
+            if token.starts_with(marker)
+                && literal_starts.binary_search(&start).is_ok()
+                && (self.tokenizer.get_added_vocabulary().is_special_token(token)
+                    || self.framing_tokens.contains(token)
+                    || self.config.tokens.image_pad_token.as_deref() == Some(token))
+            {
+                ids.extend(self.tokenize_literal(token)?);
+            } else {
+                ids.push(id);
             }
         }
         Ok(ids)

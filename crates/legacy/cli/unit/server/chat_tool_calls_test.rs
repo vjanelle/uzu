@@ -12,6 +12,70 @@ fn messages(json: &str) -> Vec<ChatMessage> {
     build_messages(&request(json), ThinkingSupport::Unsupported).expect("valid request").0
 }
 
+fn detects_loop(history: &[serde_json::Value]) -> bool {
+    has_tool_loop(&messages(&serde_json::json!({"messages":history}).to_string()))
+}
+
+#[test]
+fn tool_loop_requires_five_matching_completed_turns_at_the_end() {
+    let mut history = Vec::new();
+    for i in 0..6 {
+        let id = format!("call_{i}");
+        let args = if i % 2 == 0 {
+            r#"{"a":1,"b":2}"#
+        } else {
+            r#"{"b":2, "a":1}"#
+        };
+        history.push(serde_json::json!({"role":"assistant","reasoning_content":format!("step {i}"),
+            "tool_calls":[{"id":id,"function":{"name":"read","arguments":args}}]}));
+        assert!(!detects_loop(&history));
+        history.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":"unchanged"}));
+        assert_eq!(detects_loop(&history), i >= 4);
+    }
+    for (index, path, replacement) in [
+        (6, "/tool_calls/0/function/name", "write"),
+        (6, "/tool_calls/0/function/arguments", r#"{"a":"1","b":2}"#),
+        (7, "/content", "changed"),
+        (7, "/tool_call_id", "mismatch"),
+        (11, "/content", "new result"),
+    ] {
+        let mut changed = history.clone();
+        *changed[index].pointer_mut(path).unwrap() = replacement.into();
+        assert!(!detects_loop(&changed), "{path}");
+    }
+    history.insert(6, serde_json::json!({"role":"user","content":"continue"}));
+    assert!(!detects_loop(&history));
+}
+
+#[test]
+fn tool_loop_pairs_parallel_results_by_id_and_checks_every_call() {
+    let mut history = Vec::new();
+    for i in 0..5 {
+        let a = format!("a{i}");
+        let b = format!("b{i}");
+        history.push(serde_json::json!({"role":"assistant","tool_calls":[
+            {"id":a,"function":{"name":"first","arguments":"{}"}},
+            {"id":b,"function":{"name":"second","arguments":"{}"}}
+        ]}));
+        let mut results = [
+            serde_json::json!({"role":"tool","tool_call_id":a,"content":"one"}),
+            serde_json::json!({"role":"tool","tool_call_id":b,"content":"two"}),
+        ];
+        if i % 2 == 0 {
+            results.reverse();
+        }
+        history.extend(results);
+    }
+    assert!(detects_loop(&history));
+    history[13]["content"] = "different".into();
+    assert!(!detects_loop(&history));
+    history[13]["content"] = "two".into();
+    history[13]["tool_call_id"] = "a4".into();
+    assert!(!detects_loop(&history));
+    history.pop();
+    assert!(!detects_loop(&history));
+}
+
 #[test]
 fn tools_become_developer_message_after_system() {
     let messages = messages(

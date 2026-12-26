@@ -59,6 +59,8 @@ h1{font-size:clamp(22px,2.3vw,29px);letter-spacing:-.8px;line-height:1.25;font-w
 .head{padding:20px 22px 14px;gap:12px;min-height:62px}
 h2{font-size:16px;letter-spacing:-.3px;font-weight:610}
 .head .muted{margin-top:3px}
+#toolLoop{margin:0 22px 14px;padding:10px 12px;background:#fff0ec;color:#932f1c;border-radius:7px;font-size:13px}
+#toolLoop p{margin-top:3px}
 .plot{position:relative;height:224px;margin:0 20px 16px}
 .plot svg{width:100%;height:100%;overflow:visible;display:block}
 .plot text{fill:#737989;font-size:11px}
@@ -178,6 +180,7 @@ nav a[aria-current]{border-color:currentColor}
   <div class="grid tables">
     <section class="panel">
       <div class="head"><div><h2>Recent requests</h2><p class="muted" id="cacheUsage"></p><p class="muted" id="sharedUsage"></p><p class="muted" id="diskUsage"></p><p class="muted" id="diskActivity"></p></div><span class="muted" id="requestCount"></span></div>
+      <div id="toolLoop" role="status" hidden><strong id="toolLoopSummary"></strong><p id="toolLoopReason"></p></div>
       <div class="table-wrap"><table aria-label="Recent requests"><thead><tr><th>Time</th><th>API</th><th>Input</th><th>Cached</th><th>Cache status</th><th>Source</th><th>Restore</th><th title="Request arrival to first output, including queue and restore">First token</th><th>Output</th><th>Decode</th><th>Duration</th></tr></thead><tbody id="requests"></tbody></table></div>
       <p class="empty" id="noRequests">Chat requests will appear here.</p>
     </section>
@@ -426,6 +429,12 @@ function renderMetrics(d) {
     number(disk.skipped)+" skipped writes", number(disk.outgoing_bytes/2**20,1)+" MiB in writer",
     number(disk.read_ms,1)+" ms reading", number(disk.write_ms,1)+" ms writing"
   ].join(" · ");
+  const loop = d.last_tool_loop;
+  $("toolLoop").hidden = !loop;
+  if (loop) {
+    $("toolLoopSummary").textContent = "Tool loop rejections · "+number(d.tool_loop_rejections)+" · Latest "+loop.api+" at "+time(loop.at);
+    $("toolLoopReason").textContent = loop.reason;
+  }
   $("requests").replaceChildren();
   const requests = [...d.history,...d.active].reverse();
   $("noRequests").hidden = requests.length > 0;

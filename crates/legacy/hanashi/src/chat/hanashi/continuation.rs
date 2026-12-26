@@ -232,8 +232,8 @@ impl HanashiEncodingImpl {
                 end = Some(decoded.len());
             }
         }
-        let plain_text = match (sentinel, self.config.tokens.image_pad_token.as_deref()) {
-            (Some(sentinel), Some(pad)) if text.contains(sentinel) => Cow::Owned(text.replace(sentinel, pad)),
+        let plain_text = match (sentinel, self.literal_marker()) {
+            (Some(sentinel), Some(marker)) if text.contains(sentinel) => Cow::Owned(text.replace(sentinel, marker)),
             _ => Cow::Borrowed(text),
         };
         // A normalizing tokenizer or a template without the corresponding completed

@@ -177,6 +177,7 @@ async fn dashboard_shell_is_static_and_metrics_require_the_server_key() {
                 pool: crate::server::pool::Pool::with_cache(1, 0, 1024, |_| None, || panic!("unexpected inference"))
                     .unwrap(),
                 supports_token_count: true,
+                supports_system_text: true,
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
             })
@@ -385,6 +386,7 @@ async fn disk_cache_metrics_expose_storage_counts_without_private_data() {
                 pool: crate::server::pool::Pool::with_cache(1, 0, 1024, |_| None, || panic!("unexpected inference"))
                     .unwrap(),
                 supports_token_count: true,
+                supports_system_text: true,
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
             })

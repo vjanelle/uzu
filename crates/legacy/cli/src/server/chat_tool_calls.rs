@@ -11,6 +11,8 @@ use uzu::{
     },
 };
 
+use super::dashboard::{Api, Dashboard};
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct OaiToolCall {
     // Present only in streaming deltas, per the OpenAI wire format.
@@ -172,6 +174,80 @@ pub fn backfill_tool_result_names(messages: &mut [ChatMessage]) {
             }
         }
     }
+}
+
+const TOOL_LOOP_LIMIT: usize = 5;
+
+// Both APIs emit one tool message per result. Pair by ID within a turn, then
+// compare in call order so parallel results may arrive in any order.
+fn previous_tool_turn<'a>(
+    history: &mut std::slice::Iter<'a, ChatMessage>
+) -> Option<Vec<(&'a str, serde_json::Value, &'a Value)>> {
+    let mut results = HashMap::new();
+    for message in history.by_ref().rev() {
+        match message.role {
+            ChatRole::Tool {} => {
+                let [
+                    ChatContentBlock::ToolCallResult {
+                        identifier: Some(id),
+                        value,
+                        ..
+                    },
+                ] = message.content.as_slice()
+                else {
+                    return None;
+                };
+                if id.is_empty() || results.insert(id, value).is_some() {
+                    return None;
+                }
+            },
+            ChatRole::Assistant {} if !results.is_empty() => {
+                let mut turn = Vec::new();
+                for block in &message.content {
+                    let ChatContentBlock::ToolCall {
+                        value: call,
+                    } = block
+                    else {
+                        continue;
+                    };
+                    let result = results.remove(call.identifier.as_ref()?)?;
+                    turn.push((call.name.as_str(), parsed_arguments(&call.arguments.json)?, result));
+                }
+                return results.is_empty().then_some(turn);
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Only inspect the current transcript suffix. A new user message breaks the
+// sequence, and unrelated clients cannot contribute to another chat's limit.
+fn has_tool_loop(messages: &[ChatMessage]) -> bool {
+    if messages.len() < 2 * TOOL_LOOP_LIMIT {
+        return false;
+    }
+    let mut history = messages.iter();
+    let Some(latest) = previous_tool_turn(&mut history) else {
+        return false;
+    };
+    (1..TOOL_LOOP_LIMIT).all(|_| previous_tool_turn(&mut history).as_ref() == Some(&latest))
+}
+
+pub(super) fn check_tool_loop(
+    messages: &[ChatMessage],
+    api: Api,
+    dashboard: &Dashboard,
+) -> Result<(), String> {
+    if !has_tool_loop(messages) {
+        return Ok(());
+    }
+    let reason = format!(
+        "Tool loop stopped after {TOOL_LOOP_LIMIT} consecutive turns with identical tool names, arguments and results. Send a new user instruction to continue."
+    );
+    tracing::warn!("rejected: {reason}");
+    dashboard.record_tool_loop(api, reason.clone());
+    Err(reason)
 }
 
 pub fn insert_tools_message(

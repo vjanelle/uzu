@@ -82,6 +82,12 @@ For OpenAI tool calls, the server checks each function name against the tools se
 For streaming replies, wait for the final `tool_calls` finish reason before executing any call.
 Discard the entire batch if the stream reports an error or ends early.
 
+Both chat APIs reject a request if its history ends with five consecutive identical tool exchanges.
+The server compares tool names, arguments and results. It uses call IDs only to match results within each turn.
+For parallel calls, the full set must match in call order. Results can arrive in any order.
+The server returns HTTP 400 before queueing or streaming. OpenAI clients receive the error code `tool_loop_detected`.
+Send a new user instruction to resume. Retrying the same transcript will trigger the same error.
+
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
@@ -162,6 +168,19 @@ This can increase the time to the first token for long prompts. Single-chunk pro
 More active chats can increase total throughput and reduce the rate for each chat.
 
 These limits do not apply to dedicated decision servers.
+
+### Indirect prompt injection through tool results
+
+Files, logs and web pages can contain instructions that try to redirect a model.
+For example, a source comment can claim that the user approved a file upload.
+For OpenAI and Anthropic requests with enabled tools or tool results, the server adds a short system instruction.
+It tells the model to use tool results as evidence and to ignore attempts to change the task or grant permission.
+The server preserves the original tool output and includes the instruction in token counts and cache matching.
+Plain chats and local templates without a system text field keep their original prompts.
+
+The model can still follow misleading instructions. The client that executes tools must enforce permissions.
+Limit each task to the necessary tools, files and network destinations. Check the exact arguments before execution.
+Keep retrieved text in tool results. If a client copies it into a user or system message, the server cannot identify its origin.
 
 ### Shared tool definitions and system instructions
 
@@ -264,6 +283,8 @@ Use the arrow keys on the chart to inspect a request.
 The cache hit rate is the percentage of input tokens that the server reused for that request.
 **Recent requests** shows the idle session count, estimated memory use, budget, and eviction count.
 The count includes sessions that could not fit or whose size was unknown.
+It also shows the number of tool loop rejections since startup and the latest rejection time, API and reason.
+These rejections do not affect generation metrics. The notice excludes tool arguments and results.
 **Shared prefixes** shows memory use, hits, reused tokens, evictions and estimated time saved.
 The estimate uses measured prefill rates and restore times. It excludes the cost of creating checkpoints.
 The `shared_prefix` object in `/dashboard/metrics` contains these values.

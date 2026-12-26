@@ -526,9 +526,11 @@ impl Digests {
                 base.update(b"anonymous");
             },
         }
+        // Ignore pre-escaping Qwen4 snapshots during lookup. An old branch
+        // must not shadow a valid conversation or count as a failed restore.
         let mut visible = base.clone();
-        visible.update(b"visible/v1");
-        base.update(b"complete/v1");
+        visible.update(b"visible/v2");
+        base.update(b"complete/v2");
         Self {
             namespace: *namespace,
             identified: session.is_some(),

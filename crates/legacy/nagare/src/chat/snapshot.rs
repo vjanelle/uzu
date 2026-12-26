@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 use super::{Session, StreamInput};
 use crate::chat::{ChatSession, ChatSessionState, Instance, normalize_tool_call_arguments};
 
-const MAGIC: &[u8; 8] = b"UZUC\x01\0\0\0";
+// Version 1 could contain Qwen4 control IDs from literal message text.
+// Restoring sampled IDs bypasses prompt tokenization.
+const MAGIC: &[u8; 8] = b"UZUC\x02\0\0\0";
 const MAX_HISTORY: usize = 8 << 20;
 
 #[derive(Default)]

@@ -193,6 +193,13 @@ pub(super) struct Review {
     pub(super) ms: f64,
 }
 
+#[derive(Clone, Serialize)]
+struct ToolLoop {
+    api: Api,
+    at: u64,
+    reason: String,
+}
+
 #[derive(Clone, Serialize, Default)]
 struct Snapshot {
     shared_prefix: Option<super::shared_prefix::Stats>,
@@ -211,6 +218,8 @@ struct Snapshot {
     active: Vec<Sample>,
     completed: usize,
     interrupted: usize,
+    tool_loop_rejections: usize,
+    last_tool_loop: Option<ToolLoop>,
     history: VecDeque<Sample>,
     reviews: VecDeque<Review>,
 }
@@ -440,6 +449,20 @@ impl Dashboard {
         let mut snapshot = self.lock().clone();
         snapshot.output_tokens_per_second = self.output().rate(Instant::now());
         snapshot
+    }
+
+    pub(super) fn record_tool_loop(
+        &self,
+        api: Api,
+        reason: String,
+    ) {
+        let mut data = self.lock();
+        data.tool_loop_rejections += 1;
+        data.last_tool_loop = Some(ToolLoop {
+            api,
+            at: now(),
+            reason,
+        });
     }
 
     #[cfg(test)]

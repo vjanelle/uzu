@@ -10,6 +10,17 @@ fn reply_config(json: &str) -> ChatReplyConfig {
 }
 
 #[test]
+fn tool_output_policy_respects_the_models_system_role() {
+    for name in ["qwen4", "qwen3.6", "gemma-4", "llama-3.2"] {
+        let encoding = serde_json::json!({"type":"hanashi","name":name});
+        assert!(ChatState::supports_system_text(&encoding.to_string()), "{name}");
+    }
+    assert!(ChatState::supports_system_text(r#"{"type":"harmony","name":"gpt-oss"}"#));
+    assert!(!ChatState::supports_system_text(r#"{"type":"hanashi","name":"functiongemma"}"#));
+    assert!(!ChatState::supports_system_text("{}"));
+}
+
+#[test]
 fn client_model_is_a_reply_label_with_a_loaded_model_fallback() {
     let req = request(r#"{"messages":[],"model":"provider/Client-Choice:2026[1m]"}"#);
     let model = response_model(req.model, "local");

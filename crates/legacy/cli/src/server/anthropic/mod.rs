@@ -24,7 +24,7 @@ use uzu::session::chat::{ChatSessionError, ChatSessionStreamChunk};
 use super::{
     ChatState, ServerState,
     chat_completions::cancel_and_drain,
-    chat_tool_calls::withhold_stream_text,
+    chat_tool_calls::{check_tool_loop, withhold_stream_text},
     dashboard::{Api, Dashboard, Turn},
     pool::Admission,
     request_info::RequestInfo,
@@ -69,6 +69,7 @@ async fn parse(
     let value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
     let mut input = Input::parse(value, chat.thinking_support, count).map_err(invalid)?;
     let adapter = models.resolve(&input.model).map_err(invalid)?;
+    chat.apply_tool_output_policy(&mut input.messages);
     if !count
         && let Some(review::Review::DangerousToolUse {
             request_json,
@@ -130,6 +131,7 @@ pub async fn messages(
     dashboard: &State<Dashboard>,
 ) -> Result<(ContentType, ByteStream<impl Stream<Item = Vec<u8>> + Send>), Error> {
     let (mut input, adapter) = parse(body, chat, models, false).await?;
+    check_tool_loop(&input.messages, Api::Anthropic, dashboard).map_err(invalid)?;
     let search = match input.search.take() {
         Some(search) => {
             let provider = search_provider

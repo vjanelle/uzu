@@ -92,27 +92,25 @@ impl Renderer {
             .map(|message| RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let sentinel = match (escape_token.filter(|token| !token.is_empty()), forced_sentinel) {
-            (Some(pad), Some(sentinel)) => {
-                for rendered in &mut rendered_messages {
-                    replace_in_json_map(&mut rendered.context, pad, sentinel);
-                    replace_in_json_map(&mut rendered.message, pad, sentinel);
-                }
-                Some(sentinel.to_string())
-            },
-            (Some(pad), None)
-                if rendered_messages.iter().any(|rendered| {
-                    json_map_contains(&rendered.context, pad) || json_map_contains(&rendered.message, pad)
-                }) =>
-            {
-                let sentinel = pick_sentinel(&self.config.jinja.template, &rendered_messages);
-                for rendered in &mut rendered_messages {
-                    replace_in_json_map(&mut rendered.context, pad, &sentinel);
-                    replace_in_json_map(&mut rendered.message, pad, &sentinel);
-                }
-                Some(sentinel)
-            },
-            _ => None,
+        let sentinel = if let Some(marker) = escape_token.filter(|token| !token.is_empty())
+            && (forced_sentinel.is_some()
+                || rendered_messages.iter().any(|rendered| {
+                    json_map_contains(&rendered.context, marker) || json_map_contains(&rendered.message, marker)
+                })) {
+            let sentinel = match forced_sentinel {
+                Some(sentinel) => sentinel.to_owned(),
+                // Every '<' in data is escaped, including the one in '<:'.
+                // Joining text blocks cannot manufacture an unescaped '<:'.
+                None if marker == "<" && !self.config.jinja.template.contains("<:") => "<:".to_owned(),
+                None => pick_sentinel(&self.config.jinja.template, &rendered_messages),
+            };
+            for rendered in &mut rendered_messages {
+                replace_in_json_map(&mut rendered.context, marker, &sentinel);
+                replace_in_json_map(&mut rendered.message, marker, &sentinel);
+            }
+            Some(sentinel)
+        } else {
+            None
         };
 
         let mut jinja_context = IndexMap::<String, minijinja::Value>::new();

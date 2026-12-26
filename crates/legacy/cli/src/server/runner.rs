@@ -353,6 +353,8 @@ pub async fn run_server(
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk,
             supports_token_count,
+            supports_system_text: resolved.is_remote()
+                || resolved.encoding.as_ref().is_some_and(|value| ChatState::supports_system_text(&value.json)),
             pool,
             thinking_support,
             prefix_cache,
