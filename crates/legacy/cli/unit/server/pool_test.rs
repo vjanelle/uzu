@@ -344,7 +344,7 @@ mod isolation {
     #[derive(Default, Clone)]
     struct Echo {
         answer: Option<&'static str>,
-        reviews: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+        reviews: Option<mpsc::UnboundedSender<(String, oneshot::Sender<()>)>>,
     }
     impl Backend for Echo {
         fn identifier(&self) -> String {
@@ -412,7 +412,7 @@ mod isolation {
                 if let Some(reviews) = &self.reviews {
                     if input[0].role == (shoji::types::session::chat::ChatRole::System {}) {
                         let (send, wait) = oneshot::channel();
-                        reviews.send(send).unwrap();
+                        reviews.send((input.last().unwrap().text().unwrap(), send)).unwrap();
                         wait.await.unwrap();
                         return Ok(chat_message::Output {
                             text: Some(r#"{"verdict":"YES","reason":"Test"}"#.into()),
@@ -578,6 +578,65 @@ mod isolation {
     }
 
     #[tokio::test]
+    async fn lora_compaction_recovers_only_the_selected_models_review_intent() {
+        use uzu::engine::{Engine, EngineConfig};
+        let engine =
+            Engine::new(EngineConfig::default().with_base_path(None).with_measure_energy(false)).await.unwrap();
+        let (send, mut reviews) = mpsc::unbounded_channel();
+        let model = instance(Echo {
+            reviews: Some(send),
+            ..Default::default()
+        })
+        .await;
+        let judge = anthropic::Authorizer::chat(model.clone(), ThinkingSupport::Unsupported, false).unwrap();
+        let reviewer = anthropic::Reviewer::new(&engine, judge, None, None).await.unwrap();
+        // All three models issue the same calls, including the IDs. Only the model can separate the histories.
+        let adapters = [("qwen4-pi", [1; 32]), ("qwen4-hermes", [2; 32])].map(|(id, digest)| {
+            Arc::new(crate::server::state::Adapter {
+                id,
+                digest,
+                instance: model.clone(),
+            })
+        });
+        let pool = Pool::new(3, 0, move || ChatSlot::new(model.clone(), false)).unwrap();
+        let client =
+            client_with_adapters(pool, Some(reviewer), false, None, ThinkingSupport::Unsupported, adapters.into())
+                .await;
+        let mut body = json!({"max_tokens":100,
+            "metadata":{"user_id":json!({"session_id":"147b2536-af10-4d76-9a1b-dfc8fd8932f1"}).to_string()},
+            "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/project"}}],
+            "tools":[{"name":"Read","input_schema":{"type":"object"}}]});
+        for compacted in [false, true] {
+            for (id, intent) in [
+                ("local", "Read foo for base"),
+                ("qwen4-pi", "Read foo for Pi"),
+                ("qwen4-hermes", "Read foo for Hermes"),
+            ] {
+                body["model"] = json!(id);
+                body["messages"] = if compacted {
+                    json!([
+                        {"role":"user","content":"This session is being continued from a previous conversation that ran out of context."},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"foo"}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"ok"}]}
+                    ])
+                } else {
+                    json!([{"role":"user","content":intent}])
+                };
+                let response = client.post("/v1/messages").json(&body).dispatch().await;
+                assert_eq!(response.status(), Status::Ok);
+                for _ in 0..2 {
+                    let (state, finish) = timeout(Duration::from_secs(2), reviews.recv()).await.unwrap().unwrap();
+                    let record: Value = serde_json::from_str(&state).unwrap();
+                    assert_eq!(record["user_request"], intent, "{id} compacted={compacted}");
+                    finish.send(()).unwrap();
+                }
+                let result = response.into_json::<Value>().await.unwrap();
+                assert_eq!(result["model"], id, "{result}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn disconnect_during_review_keeps_running_inference_but_stops_later_checks_and_history() {
         use uzu::engine::{Engine, EngineConfig};
         let engine =
@@ -598,7 +657,7 @@ mod isolation {
             "tools":[{"name":"Read","input_schema":{"type":"object"}}],
             "messages":[{"role":"user","content":"Read foo"}]});
         let response = client.post("/v1/messages").json(&body).dispatch().await;
-        let finish = timeout(Duration::from_secs(2), reviews.recv()).await.unwrap().unwrap();
+        let (_, finish) = timeout(Duration::from_secs(2), reviews.recv()).await.unwrap().unwrap();
         drop(response);
         tokio::task::yield_now().await;
         assert!(pool.reserve().is_none(), "review still running");

@@ -464,9 +464,21 @@ fn lora_mixed_batch_matches_isolated_logits() {
     // Rotating lanes preserves the rows per expert. A homogeneous batch can change these counts.
     let mut total = 0.;
     let mut scores = [[0.; 3]; 3];
+    // Keep the initial three prefill rows and one decode row visible separately.
+    let prefix = 4 * model.vocab_size;
+    let mut prefix_total = 0.;
+    let mut prefix_scores = [[0.; 3]; 3];
     for (index, &adapter) in selections.iter().enumerate() {
         let control = run(&[adapter; 3], true);
         scores[index] = std::array::from_fn(|lane| mean_kl(&control[index], &mixed[lane]));
+        prefix_scores[index] = std::array::from_fn(|lane| mean_kl(&control[index][..prefix], &mixed[lane][..prefix]));
+        let prefix_kl = mean_kl(&isolated[index][..prefix], &mixed[index][..prefix]);
+        println!(
+            "First four rows, lane {index}, isolated vs mixed KL {prefix_kl:.6}, control vs mixed KL {:?}",
+            prefix_scores[index]
+        );
+        assert!(prefix_kl.is_finite());
+        prefix_total += prefix_kl;
         let divergence = mean_kl(&isolated[index], &mixed[index]);
         println!(
             "Lane {index}, isolated vs mixed KL {divergence:.6}, isolated vs homogeneous KL {:.6}, control vs mixed KL {:?}",
@@ -483,10 +495,15 @@ fn lora_mixed_batch_matches_isolated_logits() {
         for other in 0..selections.len() {
             if lane != other {
                 assert!(scores[lane][lane] < scores[other][lane], "lane {lane} matched control {other}");
+                assert!(
+                    prefix_scores[lane][lane] < prefix_scores[other][lane],
+                    "first four rows of lane {lane} matched control {other}"
+                );
             }
         }
     }
     let mean = total / selections.len() as f64;
+    println!("First four rows, mixed and isolated mean KL {:.6}", prefix_total / selections.len() as f64);
     println!("Mixed and isolated mean KL {mean:.6}");
 }
 

@@ -32,12 +32,12 @@ pub(crate) struct Projection<B: Backend> {
 impl<B: Backend> LoRALayer<B> {
     pub(crate) fn new(
         context: &B::Context,
-        [[qa, qb], [ka, kb], [va, vb], [oa, ob]]: [[&[f32]; 2]; 4],
+        [[qa, qb], [ka, kb], [va, vb], [oa, ob]]: [[&[bf16]; 2]; 4],
     ) -> Result<Self, LinearEncodeError<B>> {
         // Stack the three A matrices. Each output row uses one 32-column block of B.
         // PEFT interleaves Q and gate within each 256-channel head. The indexer has zero correction.
         let a = [qa, ka, va].concat();
-        let mut b = vec![0.0; 9856 * 96];
+        let mut b = vec![bf16::ZERO; 9856 * 96];
         for (row, src) in qb.chunks_exact(32).enumerate() {
             let head = row / 512;
             let offset = if row % 512 < 256 {
@@ -64,26 +64,20 @@ impl<B: Backend> LoRALayer<B> {
 impl<B: Backend> Projection<B> {
     fn new(
         context: &B::Context,
-        a: &[f32],
-        b: &[f32],
+        a: &[bf16],
+        b: &[bf16],
         input: u32,
         rank: u32,
         output: u32,
     ) -> Result<Self, LinearEncodeError<B>> {
-        // Metal GEMM uses BF16 operands. Fold alpha/rank (64/32) into B once.
-        let upload = |values: &[f32], scale: f32| {
-            let data: Vec<_> = values.iter().map(|x| bf16::from_f32(x * scale)).collect();
-            if data.iter().any(|x| !x.is_finite()) {
-                return Err(LinearEncodeError::UnsupportedInput("LoRA weights exceed BF16 range"));
-            }
-            let mut buffer =
-                context.create_buffer_cpu_gpu(size_of_val(data.as_slice())).map_err(LinearEncodeError::Backend)?;
-            buffer.copyin(&data);
+        let upload = |data: &[bf16]| {
+            let mut buffer = context.create_buffer_cpu_gpu(size_of_val(data)).map_err(LinearEncodeError::Backend)?;
+            buffer.copyin(data);
             buffer.handoff().map_err(LinearEncodeError::Backend)
         };
         Ok(Self {
-            a: upload(a, 1.0)?,
-            b: upload(b, 2.0)?,
+            a: upload(a)?,
+            b: upload(b)?,
             input,
             rank,
             output,

@@ -6,9 +6,10 @@ use std::{
     sync::Arc,
 };
 
+use half::bf16;
 use serde::{
     Deserialize, Deserializer,
-    de::{Error, MapAccess, Visitor},
+    de::{DeserializeSeed, Error, MapAccess, Visitor},
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -25,7 +26,7 @@ use crate::{
 const TARGETS: [usize; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
 const MODULES: [(&str, usize, usize); 4] =
     [("q_proj", 2048, 8192), ("k_proj", 2048, 512), ("v_proj", 2048, 512), ("o_proj", 4096, 2048)];
-type LayerWeights = [[Vec<f32>; 2]; 4];
+type LayerWeights = [[Vec<bf16>; 2]; 4];
 
 /// Immutable corrections for the ten sparse attention layers of Qwen4-35B-A3B.
 pub struct LoRA<B: Backend> {
@@ -150,10 +151,24 @@ fn read_file(
 }
 
 // Reject repeated tensor names and configuration keys. Value alone keeps the last occurrence.
-fn object(bytes: &[u8]) -> Result<BTreeMap<String, Value>, String> {
-    struct Unique;
+fn object(
+    bytes: &[u8],
+    header: bool,
+) -> Result<serde_json::Map<String, Value>, String> {
+    struct Unique {
+        header: bool,
+    }
+    impl<'de> DeserializeSeed<'de> for Unique {
+        type Value = serde_json::Map<String, Value>;
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            parser: D,
+        ) -> Result<Self::Value, D::Error> {
+            parser.deserialize_map(self)
+        }
+    }
     impl<'de> Visitor<'de> for Unique {
-        type Value = BTreeMap<String, Value>;
+        type Value = serde_json::Map<String, Value>;
         fn expecting(
             &self,
             f: &mut fmt::Formatter<'_>,
@@ -164,8 +179,19 @@ fn object(bytes: &[u8]) -> Result<BTreeMap<String, Value>, String> {
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut result = BTreeMap::new();
-            while let Some((name, value)) = map.next_entry::<String, Value>()? {
+            let mut result = serde_json::Map::new();
+            while let Some(name) = map.next_key::<String>()? {
+                let value = if self.header {
+                    // Every header entry is an object. Check keys before Value can discard duplicates.
+                    let fields = map
+                        .next_value_seed(Unique {
+                            header: false,
+                        })
+                        .map_err(|e| A::Error::custom(format!("{name}: {e}")))?;
+                    Value::Object(fields)
+                } else {
+                    map.next_value()?
+                };
                 if result.insert(name.clone(), value).is_some() {
                     return Err(A::Error::custom(format!("Duplicate key {name}")));
                 }
@@ -174,13 +200,17 @@ fn object(bytes: &[u8]) -> Result<BTreeMap<String, Value>, String> {
         }
     }
     let mut parser = serde_json::Deserializer::from_slice(bytes);
-    let values = parser.deserialize_map(Unique).map_err(|e| e.to_string())?;
+    let values = parser
+        .deserialize_map(Unique {
+            header,
+        })
+        .map_err(|e| e.to_string())?;
     parser.end().map_err(|e| e.to_string())?;
     Ok(values)
 }
 
 fn validate_config(bytes: &[u8]) -> Result<(), String> {
-    let mut fields = object(bytes)?;
+    let mut fields = object(bytes, false)?;
     for (name, expected) in [
         ("base_model_name_or_path", json!("Qwen/Qwen4-35B-A3B")),
         ("peft_type", json!("LORA")),
@@ -245,11 +275,24 @@ struct Tensor {
     data_offsets: [usize; 2],
 }
 
+// Metal uses BF16. Fold alpha/rank (64/32) into B before upload.
+fn bf16_weights(
+    weights: impl Iterator<Item = f32>,
+    side: &str,
+) -> Vec<bf16> {
+    let scale = if side == "B" {
+        2.0
+    } else {
+        1.0
+    };
+    weights.map(|weight| bf16::from_f32(weight * scale)).collect()
+}
+
 fn read_tensors(bytes: &[u8]) -> Result<Vec<LayerWeights>, String> {
     let (size, contents) = bytes.split_first_chunk::<8>().ok_or("Missing safetensors header")?;
     let length = usize::try_from(u64::from_le_bytes(*size)).map_err(|_| "Invalid header length")?;
     let (header, data) = contents.split_at_checked(length).ok_or("Invalid header length")?;
-    let mut tensors = object(header)?;
+    let mut tensors = object(header, true)?;
     if let Some(meta) = tensors.remove("__metadata__") {
         serde_json::from_value::<BTreeMap<String, String>>(meta).map_err(|e| format!("Invalid __metadata__: {e}"))?;
     }
@@ -271,9 +314,10 @@ fn read_tensors(bytes: &[u8]) -> Result<Vec<LayerWeights>, String> {
                     .get(start..end)
                     .filter(|s| s.len() == shape[0] * shape[1] * 4)
                     .ok_or_else(|| format!("Invalid data_offsets for {name}"))?;
-                *values = slice.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect();
+                let weights = slice.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes));
+                *values = bf16_weights(weights, side);
                 if !values.iter().all(|x| x.is_finite()) {
-                    return Err(format!("Nonfinite weight in {name}"));
+                    return Err(format!("Nonfinite BF16 weight in {name}"));
                 }
                 spans.push((start, end, name));
             }

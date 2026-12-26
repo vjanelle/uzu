@@ -35,8 +35,47 @@ fn file(
     header: serde_json::Value,
     data: &[u8],
 ) -> Vec<u8> {
-    let header = header.to_string();
+    raw_file(&header.to_string(), data)
+}
+
+fn raw_file(
+    header: &str,
+    data: &[u8],
+) -> Vec<u8> {
     [(header.len() as u64).to_le_bytes().as_slice(), header.as_bytes(), data].concat()
+}
+
+fn check_invalid_descriptor(descriptor: &str) {
+    let key = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight";
+    let header = format!(r#"{{"{key}":{descriptor}}}"#);
+    let error = read_tensors(&raw_file(&header, &vec![0; 32 * 2048 * 4])).unwrap_err();
+    assert!(error.contains(key), "{error}");
+}
+
+#[uzu_test]
+fn lora_rejects_duplicate_descriptor_fields() {
+    check_invalid_descriptor(r#"{"dtype":"F16","dtype":"F32","shape":[32,2048],"data_offsets":[0,262144]}"#);
+}
+
+#[uzu_test]
+fn lora_rejects_array_descriptor() {
+    check_invalid_descriptor(r#"[[32,2048],"F32",[0,262144]]"#);
+}
+
+#[uzu_test]
+fn lora_names_the_tensor_that_overflows_bf16_after_scaling() {
+    let a = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight";
+    let b = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight";
+    let start = 32 * 2048 * 4;
+    let mut data = vec![0; start + 8192 * 32 * 4];
+    let header = json!({
+        (a):{"dtype":"F32","shape":[32,2048],"data_offsets":[0,start]},
+        (b):{"dtype":"F32","shape":[8192,32],"data_offsets":[start,data.len()]}
+    });
+    // The scaled value fits in FP32, but rounds to infinity in BF16.
+    data[start..start + 4].copy_from_slice(&(f32::MAX / 2.0).to_le_bytes());
+    let error = read_tensors(&file(header, &data)).unwrap_err();
+    assert!(error.contains(b) && error.contains("BF16"), "{error}");
 }
 
 #[uzu_test]
@@ -136,7 +175,11 @@ mod metal {
         let ctx = create_context::<Metal>();
         let weights = [(2048, 8192, 1), (2048, 512, 3), (2048, 512, 5), (4096, 2048, 7)]
             .map(|(k, n, seed)| [samples(k * 32, seed), samples(n * 32, seed + 1)]);
-        let layer = LoRALayer::<Metal>::new(&ctx, weights.each_ref().map(|p| p.each_ref().map(Vec::as_slice))).unwrap();
+        let converted = weights.each_ref().map(|[a, b]| {
+            [super::super::bf16_weights(a.iter().copied(), "A"), super::super::bf16_weights(b.iter().copied(), "B")]
+        });
+        let layer =
+            LoRALayer::<Metal>::new(&ctx, converted.each_ref().map(|p| p.each_ref().map(Vec::as_slice))).unwrap();
         let signs = create_sign_buffer::<Metal>(
             &ctx,
             &(0..2048)
