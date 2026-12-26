@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::{any::Any, sync::Arc};
 
 use crate::{
     backends::common::{
@@ -11,7 +11,7 @@ use crate::{
         convolution::CausalConvState,
         mixer::{
             Mixer, MixerState,
-            attention::{Attention, indexer::IndexerCache},
+            attention::{Attention, LoRALayer, indexer::IndexerCache},
         },
     },
     utils::maybe_mut::MaybeMut,
@@ -143,6 +143,7 @@ pub(super) fn map_sparse<B: Backend>(
 }
 
 pub struct AttentionState<B: Backend> {
+    pub(crate) lora: Option<Arc<LoRALayer<B>>>,
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
@@ -281,6 +282,7 @@ impl<B: Backend> AttentionState<B> {
             .transpose()?;
 
         Ok(Self {
+            lora: None,
             indexer: if let Some(indexer) = &attention.indexer {
                 Some(IndexerCache::new(
                     &indexer.config,

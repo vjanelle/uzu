@@ -427,7 +427,7 @@ impl<B: Backend> Attention<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<(), AttentionEncodeError<B>> {
         assert!(self.stacked.is_none() && self.num_kv_heads.is_some() && batch_dim.is_flat());
-        let qkvg = self.projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let qkvg = self.encode_qkvg(state.lora.as_deref(), hidden, batch_dim.size(), command_buffer)?;
         self.encode_indexer(self.indexer.as_ref().unwrap(), &qkvg, batch_dim, state, false, command_buffer)?;
         let key_offset = (self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes();
         self.prepare_projected_kv(
@@ -449,13 +449,14 @@ impl<B: Backend> Attention<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let suffix_length = batch_dim.size();
+        let lora = state.as_ref().and_then(|state| state.lora.clone());
         let projections = match (&self.stacked, hidden) {
             (Some(stacked), hidden) => Projections::Stacked(
                 stacked,
                 stacked.project(self.projection.as_ref(), hidden, suffix_length, command_buffer)?,
             ),
             (None, SublayerInput::Single(hidden)) => {
-                Projections::Fused(self.projection.encode(hidden, suffix_length, command_buffer)?)
+                Projections::Fused(self.encode_qkvg(lora.as_deref(), hidden, suffix_length, command_buffer)?)
             },
             (None, SublayerInput::StackedQkv(_)) => unreachable!("rejected in TransformerLayer::new"),
         };
@@ -604,7 +605,7 @@ impl<B: Backend> Attention<B> {
                 .map_err(AttentionEncodeError::Kernel)?
         };
 
-        Ok(self.out_projection.encode(attention_output, suffix_length, command_buffer)?)
+        Ok(self.encode_out(lora.as_deref(), attention_output, suffix_length, command_buffer)?)
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.

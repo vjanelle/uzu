@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use shoji::{
     traits::{
@@ -73,6 +73,28 @@ impl ChatInstance {
             reference,
             checkpoint,
         })
+    }
+
+    /// Load an adapter for a new instance that shares the base weights.
+    pub fn with_lora(
+        &self,
+        path: &Path,
+    ) -> Result<Self, ChatSessionError> {
+        let ChatInstanceKind::Token(instance) = &self.kind else {
+            return Err(ChatSessionError::backend("LoRA requires a token backend"));
+        };
+        Ok(Self {
+            kind: ChatInstanceKind::Token(Arc::from(instance.with_lora(path)?)),
+            ..self.clone()
+        })
+    }
+
+    /// Identify the adapter configuration and weights. The base model has no digest.
+    pub fn lora_digest(&self) -> Option<[u8; 32]> {
+        match &self.kind {
+            ChatInstanceKind::Token(instance) => instance.lora_digest(),
+            ChatInstanceKind::Message(_) => None,
+        }
     }
 
     pub fn kind(&self) -> ChatInstanceKind {

@@ -1,4 +1,4 @@
-use std::{pin::Pin, sync::Arc};
+use std::{path::Path, pin::Pin, sync::Arc};
 
 use tokenizers::Tokenizer;
 
@@ -67,6 +67,17 @@ pub trait Instance:
 {
     /// Stable identity of the active snapshot layout. Unsupported backends opt out.
     fn snapshot_layout(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn with_lora(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn Instance>, Error> {
+        Err(format!("This backend does not support the LoRA adapter at {}", path.display()).into())
+    }
+
+    fn lora_digest(&self) -> Option<[u8; 32]> {
         None
     }
 

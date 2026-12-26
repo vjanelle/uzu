@@ -115,7 +115,16 @@ impl<'a, B: Backend> Snapshot<'a, B> {
         check(B::NAME == "metal" && cfg!(target_endian = "little") && model.speculator.is_some())?;
         check(state.owner.ptr_eq(&Arc::downgrade(model.tokenizer())))?;
         let capacity = state.max_context_length.ok_or_else(invalid)?;
-        self.section(b"UZUM", &[1, capacity.into(), model.vocab_size as u64])?;
+        // Keep base snapshots byte-compatible. Reject a different selection before restoring any payload.
+        let version = if state.lora_digest.is_some() {
+            2
+        } else {
+            1
+        };
+        self.section(b"UZUM", &[version, capacity.into(), model.vocab_size as u64])?;
+        if let Some(digest) = state.lora_digest {
+            check(self.value(digest)? == digest)?;
+        }
         let count = u32::from_le_bytes(self.value(state.transformer_state.context_length().to_le_bytes())?);
         let seed = u64::from_le_bytes(self.value(state.prng.seed().to_le_bytes())?);
         check(count > 0 && count <= capacity)?;

@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::{
     backends::common::Backend,
     encodable_block::{draft::common::DraftState, sampling::PRng, transformer::TransformerState},
-    engine::language_model::LanguageModel,
+    engine::language_model::{LanguageModel, LoRA},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub struct LanguageModelState<B: Backend> {
     // Each loaded model owns a distinct tokenizer. Reject a live state from
     // another model before issuing a transfer on this model's device.
     pub(super) owner: std::sync::Weak<tokenizers::Tokenizer>,
+    pub(super) lora_digest: Option<[u8; 32]>,
     pub(super) tokens: Vec<u64>,
     pub(super) prng: PRng,
     pub(super) transformer_state: TransformerState<B>,
@@ -31,6 +32,10 @@ impl<B: Backend> LanguageModelState<B> {
         self.tokens.capacity() * size_of::<u64>()
             + self.transformer_state.cache_bytes()
             + self.speculator_state.as_ref().map_or(0, DraftState::cache_bytes)
+    }
+
+    pub fn lora_digest(&self) -> Option<[u8; 32]> {
+        self.lora_digest
     }
 
     pub fn tokens(&self) -> &[u64] {
@@ -51,6 +56,10 @@ impl<B: Backend> LanguageModelState<B> {
 
 #[derive(Debug, Error)]
 pub enum LanguageModelCreateEmptyStateError<B: Backend> {
+    #[error("The LoRA adapter belongs to another model")]
+    WrongModel,
+    #[error("The transformer state does not support this LoRA adapter")]
+    IncompatibleLoRA,
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Requested context length {requested} exceeds the model limit of {limit}")]
@@ -66,6 +75,19 @@ impl<B: Backend> LanguageModel<B> {
         requested_context_length: Option<u32>,
         sampling_seed: u64,
     ) -> Result<LanguageModelState<B>, LanguageModelCreateEmptyStateError<B>> {
+        self.create_empty_state_with_lora(requested_context_length, sampling_seed, None)
+    }
+
+    pub fn create_empty_state_with_lora(
+        &self,
+        requested_context_length: Option<u32>,
+        sampling_seed: u64,
+        adapter: Option<&LoRA<B>>,
+    ) -> Result<LanguageModelState<B>, LanguageModelCreateEmptyStateError<B>> {
+        let owner = std::sync::Arc::downgrade(&self.tokenizer);
+        if adapter.is_some_and(|lora| !lora.owner.ptr_eq(&owner)) {
+            return Err(LanguageModelCreateEmptyStateError::WrongModel);
+        }
         let model_limit = self.max_context_length();
         if let (Some(requested), Some(limit)) = (requested_context_length, model_limit)
             && requested > limit
@@ -85,10 +107,14 @@ impl<B: Backend> LanguageModel<B> {
 
         let prng = PRng::new(sampling_seed);
 
-        let transformer_state = self
+        let mut transformer_state = self
             .decoder
             .create_empty_state(max_context_length, &self.engine.context)
             .map_err(LanguageModelCreateEmptyStateError::Backend)?;
+
+        if let Some(adapter) = adapter {
+            transformer_state.bind_lora(adapter).ok_or(LanguageModelCreateEmptyStateError::IncompatibleLoRA)?;
+        }
 
         let speculator_state = self
             .speculator
@@ -100,7 +126,8 @@ impl<B: Backend> LanguageModel<B> {
 
         Ok(LanguageModelState {
             acceptance: Acceptance::Fresh,
-            owner: std::sync::Arc::downgrade(&self.tokenizer),
+            owner,
+            lora_digest: adapter.map(|lora| *lora.digest()),
             tokens,
             prng,
             transformer_state,

@@ -355,3 +355,168 @@ fn snapshot_excludes_padding_and_rejected_rows() {
         }
     }
 }
+
+#[uzu_test]
+#[ignore]
+fn lora_snapshot_requires_the_same_adapter() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let adapters = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters");
+    let pi = model.load_lora(&adapters.join("qwen4-pi")).unwrap();
+    let hermes_adapter = model.load_lora(&adapters.join("qwen4-hermes")).unwrap();
+    let fresh = |adapter| model.create_empty_state_with_lora(Some(512), 42, adapter).unwrap();
+    let mut original = fresh(Some(pi.as_ref()));
+    let mut hermes = fresh(Some(hermes_adapter.as_ref()));
+    let mut base = model.create_empty_state(Some(512), 42).unwrap();
+    let prompt = [101, 102, 103];
+    turn(&runtime, &model, &mut original, &prompt);
+    let mut pi_bytes = Vec::new();
+    model.write_snapshot(&mut original, &mut pi_bytes).unwrap();
+    assert_eq!(model.snapshot_len(&original).unwrap(), pi_bytes.len() as u64);
+    assert!(model.read_snapshot(&mut hermes, &mut pi_bytes.as_slice()).is_err());
+    assert!(hermes.tokens().is_empty());
+    assert!(model.read_snapshot(&mut fresh(None), &mut pi_bytes.as_slice()).is_err());
+
+    turn(&runtime, &model, &mut base, &prompt);
+    let mut base_bytes = Vec::new();
+    model.write_snapshot(&mut base, &mut base_bytes).unwrap();
+    assert_eq!(base_bytes[4..12], 1u64.to_le_bytes());
+    assert!(model.read_snapshot(&mut fresh(Some(pi.as_ref())), &mut base_bytes.as_slice()).is_err());
+    model.read_snapshot(&mut fresh(None), &mut base_bytes.as_slice()).unwrap();
+
+    let mut reset = fresh(Some(pi.as_ref()));
+    model.read_snapshot(&mut reset, &mut pi_bytes.as_slice()).unwrap();
+    assert_eq!(original.tokens(), reset.tokens());
+    assert!(next_logits(&model, &mut original) == next_logits(&model, &mut reset));
+}
+
+#[uzu_test]
+#[ignore]
+fn lora_mixed_batch_matches_isolated_logits() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let adapters = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters");
+    let pi = model.load_lora(&adapters.join("qwen4-pi")).unwrap();
+    let hermes = model.load_lora(&adapters.join("qwen4-hermes")).unwrap();
+    let context = &engine.context;
+    assert!(model.decoder.supports_decode_batch());
+    let selections = [None, Some(pi.as_ref()), Some(hermes.as_ref())];
+    // Replay the same prefill, decode and verification sizes as scheduled_decode_matches_isolated_logits.
+    let run = |adapters: &[Option<&crate::engine::language_model::LoRA<Metal>>], batch: bool| {
+        let mut states = adapters
+            .iter()
+            .map(|&adapter| model.create_empty_state_with_lora(Some(512), 42, adapter).unwrap().transformer_state)
+            .collect::<Vec<_>>();
+        let mut logits = vec![Vec::<bf16>::new(); states.len()];
+        for tokens in [&[10u32, 43, 66][..], &[13][..], &[12, 13, 24, 35, 46, 57, 68, 79][..], &[31][..]] {
+            let mut commands = context.create_command_buffer(None, None).unwrap();
+            let dim = BatchTopology::flat(tokens.len() as u32);
+            let mut passes = Vec::new();
+            let mut outputs = Vec::new();
+            for state in &mut states {
+                state.prepare(state.context_length(), dim.size()).unwrap();
+                model.decoder.prepare_ngram_rows(state, tokens, None).unwrap();
+                let ids = commands.allocate_constant_from_slice(tokens).unwrap();
+                let pass = model.decoder.begin(&ids, &dim, Some((0..dim.size()).into()), &mut commands).unwrap();
+                if batch {
+                    let pass = model.decoder.encode_batch_prefix(pass, &dim, state, &mut commands).unwrap();
+                    passes.push((pass, &dim, state));
+                } else {
+                    outputs.push(model.decoder.finish(pass, &dim, state, &mut commands).unwrap());
+                }
+            }
+            if batch {
+                outputs = model.decoder.finish_batch(passes, &mut commands).unwrap();
+            }
+            assert_eq!(outputs.len(), states.len());
+            let mut readbacks = Vec::new();
+            for (state, output) in states.iter_mut().zip(outputs) {
+                state.encode_accept(&dim, &(0..dim.size()).collect::<Vec<_>>(), &mut commands).unwrap();
+                let size = tokens.len() * model.vocab_size * size_of::<bf16>();
+                let mut readback = context.create_buffer_gpu(size).unwrap();
+                commands.encode_copy((&output.logits.unwrap()).subrange(..size), &mut readback);
+                readbacks.push(readback);
+            }
+            block_on(commands.end_encoding().submit().wait_until_completed()).unwrap();
+            for (lane, buf) in logits.iter_mut().zip(readbacks) {
+                lane.extend(block_on(context.copyout::<bf16>(&buf)).unwrap());
+            }
+        }
+        logits
+    };
+    let isolated = run(&selections, false);
+    let mixed = run(&selections, true);
+    let mut shifted = selections;
+    shifted.rotate_right(1);
+    let mut reordered = run(&shifted, true);
+    reordered.rotate_left(1);
+    assert!(mixed == reordered, "lane order changed the adapter logits");
+    let mean_kl = |a: &[bf16], b: &[bf16]| {
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(model.vocab_size)
+            .zip(b.chunks_exact(model.vocab_size))
+            .map(|(left, right)| kl_divergence(left, right))
+            .sum::<f64>()
+            / (a.len() / model.vocab_size) as f64
+    };
+    // Rotating lanes preserves the rows per expert. A homogeneous batch can change these counts.
+    let mut total = 0.;
+    let mut scores = [[0.; 3]; 3];
+    for (index, &adapter) in selections.iter().enumerate() {
+        let control = run(&[adapter; 3], true);
+        scores[index] = std::array::from_fn(|lane| mean_kl(&control[index], &mixed[lane]));
+        let divergence = mean_kl(&isolated[index], &mixed[index]);
+        println!(
+            "Lane {index}, isolated vs mixed KL {divergence:.6}, isolated vs homogeneous KL {:.6}, control vs mixed KL {:?}",
+            mean_kl(&isolated[index], &control[index]),
+            scores[index]
+        );
+        assert!(divergence < 0.025, "lane {index} diverged from isolated inference");
+        total += divergence;
+        for other in 0..index {
+            assert!(isolated[index] != isolated[other] && mixed[index] != mixed[other]);
+        }
+    }
+    for lane in 0..selections.len() {
+        for other in 0..selections.len() {
+            if lane != other {
+                assert!(scores[lane][lane] < scores[other][lane], "lane {lane} matched control {other}");
+            }
+        }
+    }
+    let mean = total / selections.len() as f64;
+    println!("Mixed and isolated mean KL {mean:.6}");
+}
+
+#[uzu_test]
+#[ignore]
+fn lora_cache_only_matches_full_attention() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters/qwen4-pi");
+    let pi = model.load_lora(&path).unwrap();
+    let context = &engine.context;
+    let run = |cache_only| {
+        let mut state = model.create_empty_state_with_lora(Some(512), 42, Some(&pi)).unwrap();
+        let transformer = &mut state.transformer_state;
+        let tokens = [10u32, 43, 66, 13];
+        let dim = BatchTopology::flat(4);
+        let mut commands = context.create_command_buffer(None, None).unwrap();
+        transformer.prepare(0, dim.size()).unwrap();
+        model.decoder.prepare_ngram_rows(transformer, &tokens, None).unwrap();
+        let ids = commands.allocate_constant_from_slice(&tokens).unwrap();
+        let mut pass = model.decoder.begin(&ids, &dim, None, &mut commands).unwrap();
+        if cache_only {
+            pass.skip_hidden_features();
+        }
+        model.decoder.finish(pass, &dim, transformer, &mut commands).unwrap();
+        transformer.encode_accept(&dim, &[0, 1, 2, 3], &mut commands).unwrap();
+        drop(ids);
+        block_on(commands.end_encoding().submit().wait_until_completed()).unwrap();
+        next_logits(&model, &mut state)
+    };
+    assert!(run(true) == run(false), "cache-only attention changed the next logits");
+}

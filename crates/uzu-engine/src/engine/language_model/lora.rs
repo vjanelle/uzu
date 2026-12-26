@@ -29,6 +29,7 @@ type LayerWeights = [[Vec<f32>; 2]; 4];
 
 /// Immutable corrections for the ten sparse attention layers of Qwen4-35B-A3B.
 pub struct LoRA<B: Backend> {
+    pub(super) owner: std::sync::Weak<tokenizers::Tokenizer>,
     layers: Vec<Arc<LoRALayer<B>>>,
     digest: [u8; 32],
 }
@@ -129,6 +130,7 @@ impl<B: Backend> LanguageModel<B> {
             })
             .collect::<Result<_, _>>()?;
         Ok(Arc::new(LoRA {
+            owner: Arc::downgrade(&self.tokenizer),
             layers,
             digest: *hash.finalize().as_bytes(),
         }))

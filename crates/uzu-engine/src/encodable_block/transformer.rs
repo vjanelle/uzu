@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, io, range::Range, sync::Arc};
+use std::{any::Any, cmp::Reverse, io, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -12,10 +12,12 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         linear::InputRhtParameters,
+        mixer::attention::AttentionState,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{GatedResidualStream, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
+    engine::language_model::LoRA,
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
 };
@@ -346,6 +348,23 @@ pub(super) fn split_rows<B: Backend>(
 }
 
 impl<B: Backend> TransformerState<B> {
+    pub(crate) fn bind_lora(
+        &mut self,
+        adapter: &LoRA<B>,
+    ) -> Option<()> {
+        // The loader excludes looped layers. Require one owned state per layer.
+        if self.states.len() != self.stream_ops.len() {
+            return None;
+        }
+        for (index, state) in self.states.iter_mut().enumerate() {
+            if let Some(layer) = adapter.layer(index) {
+                let attention = (state.mixer.as_mut() as &mut dyn Any).downcast_mut::<AttentionState<B>>()?;
+                attention.lora = Some(layer.clone());
+            }
+        }
+        Some(())
+    }
+
     pub(crate) fn snapshot(
         mut state: MaybeMut<'_, Self>,
         snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,

@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -31,7 +31,7 @@ use uzu_engine::{
     engine::{
         Engine,
         language_model::{
-            LanguageModel,
+            LanguageModel, LoRA,
             stream::{LanguageModelInput, LanguageModelStream},
         },
     },
@@ -49,6 +49,7 @@ use crate::engine::bridge::{
 pub struct UzuChatTokenBackendInstance<B: Backend> {
     engine: Arc<Engine<B>>,
     model: Arc<LanguageModel<B>>,
+    lora: Option<Arc<LoRA<B>>>,
     config: ChatConfig,
     stop_token_ids: Vec<i32>,
     image_pad_token_id: Option<u64>,
@@ -80,6 +81,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
         Ok(Self {
             engine,
             model: Arc::new(model),
+            lora: None,
             config,
             stop_token_ids,
             image_pad_token_id: None,
@@ -104,7 +106,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 } => *seed as u64,
             };
             self.model
-                .create_empty_state(self.max_context_length, sampling_seed)
+                .create_empty_state_with_lora(self.max_context_length, sampling_seed, self.lora.as_deref())
                 .map_err(|err| ShojiBackendError::from(err.to_string()))
                 .map(|state| {
                     Box::new(UzuChatTokenBackendInstanceState::new(self.model.clone(), state, sampling_seed))
@@ -127,6 +129,12 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         >,
     > {
         let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>().unwrap();
+
+        if state.value.get_mut().lora_digest() != self.lora_digest() {
+            return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
+                "The session and the chat instance use different LoRA adapters",
+            ))));
+        }
 
         let ChatTokenStreamConfig {
             priority,
@@ -276,7 +284,26 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 
 impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
     fn snapshot_layout(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(&(self.model.snapshot_layout()?, &self.config, self.max_context_length?)).ok()
+        let base = (self.model.snapshot_layout()?, &self.config, self.max_context_length?);
+        match self.lora_digest() {
+            Some(digest) => serde_json::to_vec(&(base, digest)).ok(),
+            None => serde_json::to_vec(&base).ok(),
+        }
+    }
+
+    fn with_lora(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn ChatTokenBackendInstance>, ShojiBackendError> {
+        let lora = self.model.load_lora(path).map_err(|error| ShojiBackendError::from(error.to_string()))?;
+        Ok(Box::new(Self {
+            lora: Some(lora),
+            ..self.clone()
+        }))
+    }
+
+    fn lora_digest(&self) -> Option<[u8; 32]> {
+        self.lora.as_ref().map(|lora| *lora.digest())
     }
 
     fn with_config(
@@ -350,5 +377,78 @@ where
 
     fn metrics(&self) -> Self::Metrics {
         Some(self.metrics.clone())
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn lora_chat_reset_preserves_selection() {
+    use crate::engine::bridge::UzuLlmBackend;
+    use hanashi::chat::{EncodingConfig, hanashi::config::HanashiConfig};
+    use nagare::chat::{ChatInstance, ChatInstanceKind, ChatSession};
+    use shoji::types::{
+        basic::{ContextLength, ReasoningEffort, SamplingMethod},
+        model::{Checkpoint, Model, ModelAccessibility, ModelSource, ModelSpecialization},
+        session::chat::{ChatMessage, ChatReplyConfig},
+    };
+
+    let cache = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu");
+    let path = cache.join("models/trymirai/Qwen4-35B-A3B-M");
+    let encoding = serde_json::to_value(EncodingConfig::Hanashi {
+        config: HanashiConfig::Qwen4,
+    })
+    .unwrap();
+    let model = Model::external(
+        "qwen4".into(),
+        "test".into(),
+        "Test".into(),
+        "uzu".into(),
+        "Uzu".into(),
+        "1".into(),
+        vec![ModelSpecialization::Chat {
+            supports_vision: false,
+        }],
+        ModelAccessibility::OnDevice {
+            source: ModelSource::Filesystem {
+                path: path.display().to_string(),
+            },
+        },
+        Some(encoding.into()),
+    );
+    let config = ChatConfig::default().with_context_length(ContextLength::Custom {
+        length: 512,
+    });
+    let base = ChatInstance::new(Arc::new(UzuLlmBackend::new()), config, model, Some(Checkpoint::unmanaged(path)))
+        .await
+        .unwrap();
+    let pi = base.with_lora(&cache.join("adapters/qwen4-pi")).unwrap();
+    let hermes = base.with_lora(&cache.join("adapters/qwen4-hermes")).unwrap();
+    assert_eq!(base.lora_digest(), None);
+    assert_ne!(pi.lora_digest().unwrap(), hermes.lora_digest().unwrap());
+    let layout = |instance: &ChatInstance| {
+        let ChatInstanceKind::Token(token) = instance.kind() else {
+            panic!()
+        };
+        assert_eq!(token.with_config(ChatConfig::default()).lora_digest(), instance.lora_digest());
+        token.snapshot_layout().unwrap()
+    };
+    assert_ne!(layout(&base), layout(&pi));
+    assert_ne!(layout(&pi), layout(&hermes));
+
+    let session = ChatSession::with_instance_and_energy(&pi, false).await.unwrap();
+    let messages = vec![
+        ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user().with_text("Reply with OK.".into()),
+    ];
+    let reply = ChatReplyConfig::default().with_token_limit(Some(64)).with_sampling_method(SamplingMethod::Greedy {});
+    session.reply(messages, reply).await.unwrap();
+    let mut bytes = Vec::new();
+    session.write_snapshot(&mut bytes).unwrap();
+    session.reset().await.unwrap();
+    session.read_snapshot(&mut bytes.as_slice()).unwrap();
+    for other in [&base, &hermes] {
+        let fresh = ChatSession::with_instance_and_energy(other, false).await.unwrap();
+        assert!(fresh.read_snapshot(&mut bytes.as_slice()).is_err());
     }
 }
