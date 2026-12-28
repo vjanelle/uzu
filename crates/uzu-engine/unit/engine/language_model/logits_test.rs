@@ -271,26 +271,27 @@ fn scheduled_decode_matches_isolated_logits() {
 fn scheduled_streams_share_passes_and_stop_prefill() {
     use crate::{
         backends::metal::Metal,
-        engine::language_model::stream::{LanguageModelInput, LanguageModelStream},
+        engine::language_model::stream::{FAST_PREFILL_BLOCK, LanguageModelInput, LanguageModelStream},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let engine = block_on(Engine::<Metal>::new()).unwrap();
     let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
-    let mut state = model.create_empty_state(Some(2048), 42).unwrap();
+    // Cancellation is checked between prefill blocks, before the final token.
+    let mut state = model.create_empty_state(Some((2 * FAST_PREFILL_BLOCK) as u32), 42).unwrap();
     let polls = AtomicUsize::new(0);
     let stopped = runtime
         .block_on(LanguageModelStream::new_scheduled(
             &model,
-            &[LanguageModelInput::Tokens(&[12; 1025])],
+            &[LanguageModelInput::Tokens(&[12; FAST_PREFILL_BLOCK + 1])],
             &mut state,
             model.default_stream_options(),
             || polls.fetch_add(1, Ordering::Relaxed) > 0,
         ))
         .unwrap()
         .is_none();
-    assert!(stopped && (1..=1024).contains(&state.tokens().len()));
+    assert!(stopped && (1..=FAST_PREFILL_BLOCK).contains(&state.tokens().len()));
 
     let start = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {
