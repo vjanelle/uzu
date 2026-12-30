@@ -431,6 +431,7 @@ fn test_moe_shapes(
 #[cfg(backend = "metal")]
 #[rstest]
 #[test_attr(uzu_test)]
+#[case::small_decode(8)]
 #[case::mega(23)]
 #[case::staged(512)]
 fn test_moe_metal_repeatability(#[case] batch_dim: u32) {
