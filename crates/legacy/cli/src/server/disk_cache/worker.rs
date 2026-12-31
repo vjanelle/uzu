@@ -487,9 +487,18 @@ impl Reader<'_> {
             let history: History = serde_json::from_slice(&metadata)?;
             drop(metadata);
             let session = {
+                // An identified session can match the visible history even
+                // after a new user message ends the previous reasoning scope.
+                // Treat that as a miss before allocating any backend state.
+                let mut allowed = true;
                 let checked = ChatSession::check_snapshot_history(reader, |saved| {
-                    history.matches_candidate(&incoming, session_id, saved, key)
-                })?;
+                    allowed = slot.preserve_thinking.permits(&incoming, saved);
+                    allowed && history.matches_candidate(&incoming, session_id, saved, key)
+                });
+                if !allowed {
+                    return Ok(None);
+                }
+                let checked = checked?;
                 if cancelled.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }

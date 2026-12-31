@@ -22,6 +22,7 @@ pub async fn run_non_interactive(
     message: String,
     reasoning_effort: Option<ReasoningEffort>,
     seed: Option<i64>,
+    loops: crate::LoopOptions,
 ) -> Result<()> {
     let preferences = ApplicationState::load_preferences().unwrap_or_default();
     let config = EngineConfig::from_env();
@@ -49,7 +50,7 @@ pub async fn run_non_interactive(
             .map_err(|error| anyhow::anyhow!("Invalid --reasoning-effort: {error}"))?,
         None => support.with_preference(&preferences.thinking).reasoning_effort(),
     };
-    let session = create_session(&engine, &model, seed, true).await?;
+    let session = create_session(&engine, &model, seed, true, &loops).await?;
     let mut messages = Vec::new();
     if let Some(effort) = effort {
         messages.push(ChatMessage::system().with_reasoning_effort(effort));

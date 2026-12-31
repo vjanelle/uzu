@@ -47,7 +47,10 @@ use crate::{
     },
 };
 
+mod responses;
+
 pub struct ChatState {
+    pub(super) preserve_thinking: super::ReasoningHistory,
     pub(super) shared: Option<Arc<super::shared_prefix::SharedPrefixes>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) disk: Option<super::disk_cache::worker::DiskCache>,
@@ -90,10 +93,11 @@ impl ChatState {
 
     // Apply once to the complete request, before counting tokens or matching
     // history. Keep the same prefix from tool declaration through the last result.
-    pub(super) fn apply_tool_output_policy(
+    pub(super) fn apply_input_policies(
         &self,
         messages: &mut Vec<ChatMessage>,
     ) {
+        self.preserve_thinking.apply(messages);
         if !self.supports_system_text
             || !messages.iter().any(|message| {
                 matches!(message.role, ChatRole::Tool {})
@@ -878,10 +882,11 @@ pub(super) async fn prepare_input(
     session: &ChatSession,
     mut messages: Vec<ChatMessage>,
     prefix_cache: bool,
+    preserve_thinking: super::ReasoningHistory,
 ) -> Result<Vec<ChatMessage>, uzu::session::chat::ChatSessionError> {
     if prefix_cache {
         let current = session.messages().await;
-        if extends_history(&messages, &current) {
+        if extends_history(&messages, &current) && preserve_thinking.permits(&messages, &current) {
             return Ok(messages.split_off(current.len()));
         }
     }
@@ -892,7 +897,12 @@ pub(super) async fn prepare_input(
 fn send_response(
     sender: &mpsc::UnboundedSender<Vec<u8>>,
     response: &ChatCompletionResponse,
+    output: Option<responses::Output>,
 ) -> bool {
+    if let Some(output) = output {
+        let result = output.blocking(response);
+        return sender.send(result.to_string().into_bytes()).is_ok() && result["status"] != "failed";
+    }
     serde_json::to_vec(response).is_ok_and(|bytes| sender.send(bytes).is_ok())
 }
 
@@ -934,6 +944,7 @@ async fn run_blocking(
     created: i64,
     prefix_cache: bool,
     tools: ReplyTools,
+    output: Option<responses::Output>,
     sender: mpsc::UnboundedSender<Vec<u8>>,
     mut log: RequestLog,
 ) {
@@ -1049,7 +1060,7 @@ async fn run_blocking(
         }],
         usage: usage_from_stats(&reply.stats, prefix_cache),
     };
-    if send_response(&sender, &response) && complete && slot.capturing() {
+    if send_response(&sender, &response, output) && complete && slot.capturing() {
         let mut wire = WireDeltas::default();
         for call in response.choices[0].message.tool_calls.iter().flatten() {
             wire.push(call);
@@ -1058,21 +1069,77 @@ async fn run_blocking(
     }
 }
 
+struct StreamOutput {
+    id: String,
+    model: String,
+    created: i64,
+    sender: mpsc::UnboundedSender<Event>,
+    responses: Option<responses::Output>,
+}
+
+impl StreamOutput {
+    fn start(&mut self) -> bool {
+        if let Some(output) = &mut self.responses {
+            output.start(&self.sender);
+            !self.sender.is_closed()
+        } else {
+            self.send(
+                StreamDelta {
+                    role: Some("assistant".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+        }
+    }
+
+    fn send(
+        &mut self,
+        delta: StreamDelta,
+        finish: Option<String>,
+        usage: Option<ChatCompletionUsage>,
+    ) -> bool {
+        if let Some(output) = &mut self.responses {
+            output.delta(delta, finish, usage);
+            !self.sender.is_closed()
+        } else {
+            self.sender.send(Event::data(chunk_json(&self.id, &self.model, self.created, delta, finish, usage))).is_ok()
+        }
+    }
+
+    fn error(
+        &mut self,
+        body: &OaiErrorResponse,
+    ) {
+        if let Some(output) = &mut self.responses {
+            output.error(&self.sender, body);
+        } else {
+            let _ = self.sender.send(Event::data(serde_json::to_string(body).unwrap_or_default()));
+        }
+    }
+
+    fn end(&self) -> bool {
+        if let Some(output) = &self.responses {
+            !self.sender.is_closed() && !output.failed()
+        } else {
+            self.sender.send(Event::data("[DONE]")).is_ok()
+        }
+    }
+}
+
 async fn run_stream(
     reservation: OpenAIReservation,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
-    id: String,
-    model: String,
-    created: i64,
+    mut output: StreamOutput,
     prefix_cache: bool,
     tools: ReplyTools,
-    sender: mpsc::UnboundedSender<Event>,
     mut log: RequestLog,
 ) {
     let (mut slot, cache) = tokio::select! {
         biased;
-        () = sender.closed() => {
+        () = output.sender.closed() => {
             log.fail("client disconnected");
             return;
         },
@@ -1083,7 +1150,7 @@ async fn run_stream(
     log.turn.activate();
     tokio::select! {
         biased;
-        () = sender.closed() => {
+        () = output.sender.closed() => {
             log.fail("client disconnected");
             return;
         },
@@ -1096,24 +1163,13 @@ async fn run_stream(
             // The SSE response is already committed as 200, so the error travels
             // as an OpenAI-style error event, the way OpenAI reports mid-stream.
             let body = oai_error_body(Status::InternalServerError, "backend_error", &error.to_string());
-            let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
-            let _ = sender.send(Event::data("[DONE]"));
+            output.error(&body);
+            output.end();
             return;
         },
     };
 
-    let start = chunk_json(
-        &id,
-        &model,
-        created,
-        StreamDelta {
-            role: Some("assistant".to_string()),
-            ..StreamDelta::default()
-        },
-        None,
-        None,
-    );
-    if sender.send(Event::data(start)).is_err() {
+    if !output.start() {
         log.fail("client disconnected");
         return;
     }
@@ -1136,7 +1192,7 @@ async fn run_stream(
         // boundary and lets the session run its cancelled-turn history cleanup.
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
-            () = sender.closed() => {
+            () = output.sender.closed() => {
                 cancel_and_drain(&stream).await;
                 log.fail("client disconnected");
                 return;
@@ -1159,18 +1215,15 @@ async fn run_stream(
                 if reasoning.len() > reasoning_start {
                     let delta = reasoning[reasoning_start..].to_string();
                     emitted_reasoning = reasoning.len();
-                    let sent = sender.send(Event::data(chunk_json(
-                        &id,
-                        &model,
-                        created,
+                    let sent = output.send(
                         StreamDelta {
                             reasoning_content: Some(delta),
                             ..StreamDelta::default()
                         },
                         None,
                         None,
-                    )));
-                    if sent.is_err() {
+                    );
+                    if !sent {
                         cancel_and_drain(&stream).await;
                         log.fail("client disconnected");
                         return;
@@ -1181,18 +1234,15 @@ async fn run_stream(
                 if !withhold_stream_text(has_tools, &text) && text.len() > start {
                     let delta = text[start..].to_string();
                     emitted = text.len();
-                    let sent = sender.send(Event::data(chunk_json(
-                        &id,
-                        &model,
-                        created,
+                    let sent = output.send(
                         StreamDelta {
                             content: Some(delta),
                             ..StreamDelta::default()
                         },
                         None,
                         None,
-                    )));
-                    if sent.is_err() {
+                    );
+                    if !sent {
                         cancel_and_drain(&stream).await;
                         log.fail("client disconnected");
                         return;
@@ -1205,7 +1255,7 @@ async fn run_stream(
                         cancel_and_drain(&stream).await;
                         log.fail(&error.to_string());
                         let body = stream_error_body(&error);
-                        let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
+                        output.error(&body);
                         errored = true;
                         break;
                     },
@@ -1214,18 +1264,15 @@ async fn run_stream(
                     if let Some(wire) = &mut wire {
                         wire.push(&delta);
                     }
-                    let sent = sender.send(Event::data(chunk_json(
-                        &id,
-                        &model,
-                        created,
+                    let sent = output.send(
                         StreamDelta {
                             tool_calls: Some(vec![delta]),
                             ..StreamDelta::default()
                         },
                         None,
                         None,
-                    )));
-                    if sent.is_err() {
+                    );
+                    if !sent {
                         cancel_and_drain(&stream).await;
                         log.fail("client disconnected");
                         return;
@@ -1248,7 +1295,7 @@ async fn run_stream(
                 log.fail(&error.to_string());
                 // Committed 200 stream: report as an OpenAI-style error event.
                 let body = stream_error_body(&error);
-                let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
+                output.error(&body);
                 break;
             },
         }
@@ -1262,18 +1309,15 @@ async fn run_stream(
         let start =
             (emitted..=final_text.len()).find(|&index| final_text.is_char_boundary(index)).unwrap_or(final_text.len());
         if final_text.len() > start {
-            let sent = sender.send(Event::data(chunk_json(
-                &id,
-                &model,
-                created,
+            let sent = output.send(
                 StreamDelta {
                     content: Some(final_text[start..].to_string()),
                     ..StreamDelta::default()
                 },
                 None,
                 None,
-            )));
-            if sent.is_err() {
+            );
+            if !sent {
                 cancel_and_drain(&stream).await;
                 log.fail("client disconnected");
                 return;
@@ -1283,16 +1327,9 @@ async fn run_stream(
         let usage = final_stats
             .as_ref()
             .map_or_else(ChatCompletionUsage::default, |stats| usage_from_stats(stats, prefix_cache));
-        let _ = sender.send(Event::data(chunk_json(
-            &id,
-            &model,
-            created,
-            StreamDelta::default(),
-            Some(finish_reason),
-            Some(usage),
-        )));
+        let _ = output.send(StreamDelta::default(), Some(finish_reason), Some(usage));
     }
-    if sender.send(Event::data("[DONE]")).is_ok()
+    if output.end()
         && !errored
         && complete
         && let Some(wire) = wire
@@ -1312,6 +1349,32 @@ pub async fn handle_chat_completions(
     request_info: &RequestInfo,
     content_type: &ContentType,
 ) -> ChatCompletionResult {
+    handle_openai(body, state, chat, dashboard, request_info, content_type, false).await
+}
+
+#[allow(private_interfaces)]
+#[post("/responses", format = "json", data = "<body>")]
+#[tracing::instrument(skip_all, parent = &request_info.span)]
+pub async fn handle_responses(
+    body: Data<'_>,
+    state: &State<ServerState>,
+    chat: &State<ChatState>,
+    dashboard: &State<Dashboard>,
+    request_info: &RequestInfo,
+    content_type: &ContentType,
+) -> ChatCompletionResult {
+    handle_openai(body, state, chat, dashboard, request_info, content_type, true).await
+}
+
+async fn handle_openai(
+    body: Data<'_>,
+    state: &State<ServerState>,
+    chat: &State<ChatState>,
+    dashboard: &State<Dashboard>,
+    request_info: &RequestInfo,
+    content_type: &ContentType,
+    is_responses: bool,
+) -> ChatCompletionResult {
     let body = match body.open(ByteUnit::Mebibyte(64)).into_string().await {
         Ok(body) if body.is_complete() => body.into_inner(),
         Ok(_) => {
@@ -1328,15 +1391,18 @@ pub async fn handle_chat_completions(
     };
     tracing::debug!("--> {} {} body={}", request_info.method, request_info.uri, log_body);
 
-    let mut request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
+    let parsed = if is_responses {
+        responses::parse(&body).map(|(request, tools)| (request, Some(tools)))
+    } else {
+        serde_json::from_str::<ChatCompletionRequest>(&body)
+            .map(|request| (request, None))
+            .map_err(|e| format!("failed to parse chat completion request: {e}"))
+    };
+    let (mut request, response_tools) = match parsed {
         Ok(request) => request,
         Err(error) => {
             tracing::info!("rejected: {error}");
-            return invalid_request_response(
-                "body",
-                "invalid_request",
-                format!("failed to parse chat completion request: {error}"),
-            );
+            return invalid_request_response("body", "invalid_request", error);
         },
     };
 
@@ -1375,7 +1441,7 @@ pub async fn handle_chat_completions(
         },
     };
 
-    chat.apply_tool_output_policy(&mut messages);
+    chat.apply_input_policies(&mut messages);
     if let Err(reason) = check_tool_loop(&messages, Api::OpenAI, dashboard) {
         return invalid_request_response("messages", "tool_loop_detected", reason);
     }
@@ -1411,19 +1477,46 @@ pub async fn handle_chat_completions(
     };
 
     let id = request_info.id.as_str().to_owned();
+    let output = response_tools.map(|names| responses::Output::new(&id, &model, created, names));
     if is_stream {
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(reservation, messages, config, id, model, created, chat.prefix_cache, tools, sender, log)
-                .in_current_span(),
+            run_stream(
+                reservation,
+                messages,
+                config,
+                StreamOutput {
+                    id,
+                    model,
+                    created,
+                    sender,
+                    responses: output,
+                },
+                chat.prefix_cache,
+                tools,
+                log,
+            )
+            .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
         ChatCompletionResult::Stream(EventStream::from(body).heartbeat(std::time::Duration::from_secs(3)))
     } else {
         let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(
-            run_blocking(reservation, messages, config, id, model, created, chat.prefix_cache, tools, sender, log)
-                .in_current_span(),
+            run_blocking(
+                reservation,
+                messages,
+                config,
+                id,
+                model,
+                created,
+                chat.prefix_cache,
+                tools,
+                output,
+                sender,
+                log,
+            )
+            .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> = Box::pin(response_bytes(receiver, false));
         // Hand the body to Rocket immediately so it can write keepalives and

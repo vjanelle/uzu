@@ -170,6 +170,7 @@ async fn dashboard_shell_is_static_and_metrics_require_the_server_key() {
             .manage(ServerKey::new(Some("secret".into())).unwrap())
             .manage(Dashboard::new("private-model".into(), None, true, false))
             .manage(ChatState {
+                preserve_thinking: Default::default(),
                 shared: None,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 disk: None,
@@ -380,6 +381,7 @@ async fn disk_cache_metrics_expose_storage_counts_without_private_data() {
             .manage(ServerKey::new(Some("CANARY".into())).unwrap())
             .manage(dashboard)
             .manage(ChatState {
+                preserve_thinking: Default::default(),
                 shared: None,
                 disk: Some(DiskCache::new(store.clone(), 1024)),
                 routing: Some(Arc::new(routing)),

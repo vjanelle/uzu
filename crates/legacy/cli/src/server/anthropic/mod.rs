@@ -69,7 +69,7 @@ async fn parse(
     let value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
     let mut input = Input::parse(value, chat.thinking_support, count).map_err(invalid)?;
     let adapter = models.resolve(&input.model).map_err(invalid)?;
-    chat.apply_tool_output_policy(&mut input.messages);
+    chat.apply_input_policies(&mut input.messages);
     if !count
         && let Some(review::Review::DangerousToolUse {
             request_json,

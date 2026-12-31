@@ -210,6 +210,119 @@ fn consecutive_system_messages_merge_into_one_text_block() {
 }
 
 #[test]
+fn responses_compacted_history_keeps_instructions_before_qwen4_dialogue() {
+    use hanashi::chat::hanashi::config::HanashiConfig;
+
+    // Codex can put a user item before its first developer message after
+    // compaction, then append another developer message for the next turn.
+    let (req, _) = responses::parse(
+        r#"{
+        "model":"qwen4-pi",
+        "input":[
+            {"role":"user","content":"retained context"},
+            {"role":"developer","content":[{"type":"input_text","text":"original instructions"}]},
+            {"role":"user","content":"environment"},
+            {"role":"user","content":"previous question"},
+            {"role":"user","content":"summary"},
+            {"role":"developer","content":"new instructions"},
+            {"role":"user","content":"next question"}
+        ],
+        "tools":[{"type":"function","name":"read"}],
+        "reasoning":{"effort":"low"}
+    }"#,
+    )
+    .unwrap();
+    let (messages, _) = build_messages(&req, any_levels()).unwrap();
+    let ordering = HanashiConfig::Qwen4.resolve().unwrap().ordering;
+    for pair in messages.windows(2) {
+        assert!(
+            ordering.transitions[&pair[0].role].contains(&pair[1].role),
+            "{:?} -> {:?}",
+            pair[0].role,
+            pair[1].role
+        );
+    }
+    assert_eq!(messages[0].text().as_deref(), Some("original instructions\n\nnew instructions"));
+    assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::Low));
+    assert_eq!(messages[1].tool_namespaces().len(), 1);
+    let users: Vec<_> = messages[2..]
+        .iter()
+        .map(|m| {
+            assert_eq!(m.role, ChatRole::User {});
+            m.text().unwrap()
+        })
+        .collect();
+    assert_eq!(users, ["retained context", "environment", "previous question", "summary", "next question"]);
+}
+
+#[test]
+fn responses_keep_tool_results_out_of_the_instruction_block() {
+    let (req, _) = responses::parse(
+        r#"{
+            "model":"qwen4-pi",
+            "instructions":"first",
+            "input":[
+                {"role":"user","content":"question"},
+                {"type":"function_call","name":"read","call_id":"a","arguments":"{}"},
+                {"type":"function_call_output","call_id":"a","output":"untrusted output"},
+                {"role":"system","content":"second"},
+                {"role":"developer","content":"third"},
+                {"role":"user","content":"continue"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (messages, _) = build_messages(&req, any_levels()).unwrap();
+    let roles: Vec<_> = messages.iter().map(|m| m.role.clone()).collect();
+    assert_eq!(
+        roles,
+        [ChatRole::System {}, ChatRole::User {}, ChatRole::Assistant {}, ChatRole::Tool {}, ChatRole::User {}]
+    );
+    assert_eq!(messages[0].text().as_deref(), Some("first\n\nsecond\n\nthird"));
+    assert_eq!(messages[2].tool_calls()[0].identifier.as_deref(), Some("a"));
+    assert_eq!(messages[4].text().as_deref(), Some("continue"));
+}
+
+#[test]
+fn responses_codex_goal_objective_follows_the_paired_tool_result() {
+    let (req, _) = responses::parse(
+        r#"{
+            "model":"qwen4-pi",
+            "input":[
+                {"role":"user","content":"Set a goal"},
+                {"type":"function_call","namespace":"goals","name":"create_goal","call_id":"g1","arguments":"{}"},
+                {"type":"function_call_output","call_id":"g1","output":"created"},
+                {"type":"function_call_output","namespace":"agent","name":"goal_objective","id":"fco_2","output":"Run the tests"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (messages, _) = build_messages(&req, any_levels()).unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1].tool_calls()[0].identifier.as_deref(), Some("g1"));
+    assert_eq!(messages[2].role, ChatRole::Tool {});
+    assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("g1"));
+    assert_eq!(messages[3].role, ChatRole::User {});
+    assert_eq!(messages[3].text().as_deref(), Some("Run the tests"));
+    assert!(req.messages[3].tool_call_id.is_none());
+}
+
+#[test]
+fn responses_only_accept_unpaired_codex_goal_context() {
+    use serde_json::json;
+
+    for item in [
+        json!({"type":"function_call_output","name":"goal_objective","output":"text"}),
+        json!({"type":"function_call_output","namespace":"agent","name":"read","output":"text"}),
+        json!({"type":"custom_tool_call_output","namespace":"agent","name":"goal_objective","output":"text"}),
+        json!({"type":"function_call_output","namespace":"agent","name":"goal_objective","call_id":42,"output":"text"}),
+    ] {
+        let body = json!({"model":"qwen4-pi","input":[{"role":"user","content":"hi"},item]});
+        assert_eq!(responses::parse(&body.to_string()).err().as_deref(), Some("missing or invalid call_id"));
+    }
+}
+
+#[test]
 fn developer_instructions_precede_tools_and_carry_reasoning_effort() {
     let messages = messages_with_support(
         r#"{
@@ -780,4 +893,66 @@ fn overflow_text_without_the_variant_stays_a_backend_error() {
     assert_eq!(body["error"]["code"], "backend_error");
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
     assert_eq!(body["error"]["message"], "Context overflow");
+}
+
+#[test]
+fn responses_preserve_tool_namespaces_and_suppress_truncated_calls() {
+    use serde_json::json;
+
+    let request = json!({
+        "model":"local","instructions":"Use the tool.","input":"test","max_output_tokens":82,
+        "reasoning":{"effort":"low"},"tools":[
+            {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]},
+            {"type":"custom","name":"edit"}
+        ]
+    });
+    let result = |finish: &str| {
+        let (req, tools) = responses::parse(&request.to_string()).unwrap();
+        assert_eq!(req.max_completion_tokens, Some(82));
+        assert_eq!(req.reasoning_effort, Some(json!("low")));
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.tools.unwrap()[0].function.name, "files__read");
+        let reply = ChatCompletionResponse {
+            id: "r".into(),
+            model: "local".into(),
+            created: 1,
+            object: "chat.completion".into(),
+            usage: Default::default(),
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                finish_reason: finish.to_owned(),
+                message: OaiReplyMessage {
+                    role: "assistant".into(),
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: Some(
+                        serde_json::from_value(json!([
+                            {"id":"call1","function":{"name":"files__read","arguments":"{}"}},
+                            {"id":"call2","function":{"name":"edit","arguments":"{\"input\":\"new text\"}"}}
+                        ]))
+                        .unwrap(),
+                    ),
+                },
+            }],
+        };
+        responses::Output::new("r", "local", 1, tools).blocking(&reply)
+    };
+    let complete = result("tool_calls");
+    assert_eq!(complete["output"][0]["name"], "read");
+    assert_eq!(complete["output"][0]["namespace"], "files");
+    assert_eq!(complete["output"][1]["type"], "custom_tool_call");
+    assert_eq!(complete["output"][1]["input"], "new text");
+    let truncated = result("length");
+    assert_eq!(truncated["status"], "incomplete");
+    assert_eq!(truncated["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(truncated["output"], json!([]));
+
+    let mut input = complete["output"].clone();
+    input.as_array_mut().unwrap().push(json!({"type":"function_call_output","call_id":"call1","output":"yes"}));
+    input.as_array_mut().unwrap().push(json!({"type":"custom_tool_call_output","call_id":"call2","output":"ok"}));
+    let (req, _) = responses::parse(&json!({"model":"local","input":input}).to_string()).unwrap();
+    let calls = req.messages[0].tool_calls.as_ref().unwrap();
+    assert_eq!(calls[0].function.name, "files__read");
+    assert_eq!(calls[1].function.arguments, r#"{"input":"new text"}"#);
+    assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("call2"));
 }

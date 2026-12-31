@@ -35,6 +35,7 @@ pub struct ApplicationProps {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub seed: Option<i64>,
     pub no_tools: bool,
+    pub loops: crate::LoopOptions,
 }
 
 pub struct ModelState {
@@ -54,6 +55,7 @@ pub struct ApplicationState {
     thinking_override: Option<ThinkingPreference>,
     pub seed: Option<i64>,
     pub no_tools: bool,
+    pub loops: crate::LoopOptions,
     pub engine: Engine,
     pub flow: Option<Box<dyn Flow>>,
     pub history: Vec<HistoryCellType>,
@@ -144,6 +146,7 @@ pub fn Application(
         }),
         seed: props.seed,
         no_tools: props.no_tools,
+        loops: props.loops.clone(),
         flow: None,
         history: Vec::new(),
         registry: FlowRegistry::default()

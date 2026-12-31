@@ -25,5 +25,5 @@ export MIRAI_LOG_REFUSAL_PAYLOADS="${MIRAI_LOG_REFUSAL_PAYLOADS:-1}"
 exec ./target/release/cli server \
   --model "$chat" \
   --permission-model "${MIRAI_PERMISSION_MODEL:-$chat}" \
-  --port 18085 --host 0.0.0.0 \
+  --port 18085 --host 127.0.0.1 \
   --measure-energy "$@"

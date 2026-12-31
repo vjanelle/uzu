@@ -10,6 +10,8 @@ mod storage;
 #[derive(Parser)]
 #[command(name = "cli", bin_name = "cli", version, args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[command(flatten)]
+    loops: LoopOptions,
     /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
@@ -30,11 +32,38 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Clone, Default, clap::Args)]
+pub struct LoopOptions {
+    /// Load the Rapid-MLX adaptive adapter for qwen4-loop-auto.
+    #[arg(long, value_name = "DIR", requires = "model")]
+    loop_auto: Option<std::path::PathBuf>,
+    /// Load the two-pass MLX adapter for qwen4-loop-t2.
+    #[arg(long, value_name = "DIR", requires = "model")]
+    loop_t2: Option<std::path::PathBuf>,
+    /// Load the three-pass MLX adapter for qwen4-loop-t3.
+    #[arg(long, value_name = "DIR", requires = "model")]
+    loop_t3: Option<std::path::PathBuf>,
+}
+
+impl LoopOptions {
+    fn selected(&self) -> impl Iterator<Item = (&'static str, &std::path::Path, Option<usize>)> {
+        [
+            ("qwen4-loop-auto", &self.loop_auto, None),
+            ("qwen4-loop-t2", &self.loop_t2, Some(2)),
+            ("qwen4-loop-t3", &self.loop_t3, Some(3)),
+        ]
+        .into_iter()
+        .filter_map(|(id, path, passes)| Some((id, path.as_deref()?, passes)))
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List the models that `--model` accepts.
     ListModels,
     Server {
+        #[command(flatten)]
+        loops: LoopOptions,
         /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
         #[arg(long, value_name = "MODEL")]
         model: String,
@@ -78,6 +107,9 @@ enum Commands {
         /// Maximum unencrypted disk cache size in GiB. Set 0 to disable persistence.
         #[arg(long, default_value_t = 0)]
         prefix_cache_disk_gib: u64,
+        /// Retain prior assistant reasoning. Does not set the current reply's thinking effort.
+        #[arg(long, value_enum, default_value_t = server::ReasoningHistory::On)]
+        preserve_thinking: server::ReasoningHistory,
         /// Reuse a slot's state when the new prompt extends its history (enabled by default).
         #[arg(long = "prefix-cache", action = clap::ArgAction::SetTrue, conflicts_with = "no_prefix_cache")]
         prefix_cache: bool,
@@ -117,12 +149,17 @@ async fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    anyhow::ensure!(
+        cli.loops.selected().count() <= 1,
+        "Select one loop adapter for chat. Server mode accepts multiple adapters."
+    );
     match cli.command {
         Some(Commands::ListModels) => interactive::run_list_models().await?,
         Some(Commands::Server {
             model,
             pi_lora,
             hermes_lora,
+            loops,
             port,
             host,
             max_parallel,
@@ -132,6 +169,7 @@ async fn run(cli: Cli) -> Result<()> {
             tool_midpoint,
             no_tool_midpoint,
             prefix_cache_disk_gib,
+            preserve_thinking,
             prefix_cache,
             no_prefix_cache,
             permission_model,
@@ -144,6 +182,7 @@ async fn run(cli: Cli) -> Result<()> {
                 model,
                 pi_lora,
                 hermes_lora,
+                loops,
                 host,
                 port,
                 max_parallel.get(),
@@ -152,6 +191,7 @@ async fn run(cli: Cli) -> Result<()> {
                 shared_prefix_mib,
                 tool_midpoint || !no_tool_midpoint,
                 prefix_cache_disk_gib,
+                preserve_thinking,
                 (prefix_cache || !no_prefix_cache) && prefix_cache_mib > 0,
                 verbose_file_log,
                 cli.seed,
@@ -177,12 +217,52 @@ async fn run(cli: Cli) -> Result<()> {
                     message,
                     cli.reasoning_effort,
                     cli.seed,
+                    cli.loops,
                 )
                 .await?;
             },
-            None => interactive::run_interactive(cli.model, cli.reasoning_effort, cli.seed, cli.no_tools).await?,
+            None => {
+                interactive::run_interactive(cli.model, cli.reasoning_effort, cli.seed, cli.no_tools, cli.loops).await?
+            },
         },
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_adapter_selection() {
+        let chat =
+            Cli::try_parse_from(["cli", "--model", "base", "--loop-auto", "adaptive", "--message", "hello"]).unwrap();
+        assert_eq!(chat.loops.selected().next(), Some(("qwen4-loop-auto", std::path::Path::new("adaptive"), None)));
+        assert!(Cli::try_parse_from(["cli", "--loop-t2", "fixed"]).is_err());
+        let server = Cli::try_parse_from([
+            "cli",
+            "server",
+            "--model",
+            "base",
+            "--loop-t2",
+            "fixed",
+            "--loop-t3",
+            "fixed",
+            "--loop-auto",
+            "adaptive",
+        ])
+        .unwrap();
+        let Some(Commands::Server {
+            loops,
+            ..
+        }) = server.command
+        else {
+            panic!("Expected server mode")
+        };
+        assert_eq!(
+            loops.selected().map(|(id, _, passes)| (id, passes)).collect::<Vec<_>>(),
+            [("qwen4-loop-auto", None), ("qwen4-loop-t2", Some(2)), ("qwen4-loop-t3", Some(3))]
+        );
+    }
 }

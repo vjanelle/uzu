@@ -44,6 +44,7 @@ impl CliApplication {
         reasoning_effort: Option<ReasoningEffort>,
         seed: Option<i64>,
         no_tools: bool,
+        loops: crate::LoopOptions,
     ) -> Result<(), CliError> {
         if !std::io::stdout().is_terminal() {
             return Err(CliError::RenderingError {
@@ -58,6 +59,7 @@ impl CliApplication {
                 reasoning_effort,
                 seed,
                 no_tools,
+                loops,
             )
         }
         .render_loop()

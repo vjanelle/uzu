@@ -121,11 +121,11 @@ pub async fn ensure_session(
         }
     }
 
-    let (engine, seed, no_tools) = {
+    let (engine, seed, no_tools, loops) = {
         let state = state.read();
-        (state.engine.clone(), state.seed, state.no_tools)
+        (state.engine.clone(), state.seed, state.no_tools, state.loops.clone())
     };
-    let session = match create_session(&engine, model, seed, no_tools).await {
+    let session = match create_session(&engine, model, seed, no_tools, &loops).await {
         Ok(session) => session,
         Err(error) => {
             let mut state = state.write();
@@ -155,6 +155,7 @@ pub async fn create_session(
     model: &Model,
     seed: Option<i64>,
     no_tools: bool,
+    loops: &crate::LoopOptions,
 ) -> anyhow::Result<ChatSession> {
     let mut config = ChatConfig::default();
     if let Some(seed) = seed {
@@ -162,7 +163,13 @@ pub async fn create_session(
             seed,
         });
     }
-    let mut session = engine.chat(model.clone(), config).await?;
+    let mut session = if let Some((_, path, passes)) = loops.selected().next() {
+        anyhow::ensure!(model.is_on_device(), "Looped Qwen4 requires a local model");
+        let instance = engine.chat_instance(model.clone(), config).await?.with_qwen4_loop(path, passes)?;
+        engine.chat_with_instance(&instance).await?
+    } else {
+        engine.chat(model.clone(), config).await?
+    };
     if !no_tools && session.supports_tool_calls().await {
         session.add_tool(get_current_date_time).await?;
         session.add_tool(sleep).await?;

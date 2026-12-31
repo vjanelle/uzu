@@ -405,6 +405,10 @@ pub fn withhold_stream_text(
 pub(super) struct WireDeltas(std::collections::BTreeMap<usize, OaiToolCall>);
 
 impl WireDeltas {
+    pub(super) fn into_calls(self) -> impl Iterator<Item = OaiToolCall> {
+        self.0.into_values()
+    }
+
     pub fn push(
         &mut self,
         delta: &OaiToolCall,

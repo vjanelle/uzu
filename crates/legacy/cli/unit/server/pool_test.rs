@@ -212,6 +212,7 @@ async fn client_with_adapters(
 ) -> Client {
     let server = rocket::build()
         .manage(ChatState {
+            preserve_thinking: Default::default(),
             shared: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             disk: None,
@@ -233,6 +234,7 @@ async fn client_with_adapters(
             "/v1",
             rocket::routes![
                 handle_chat_completions,
+                crate::server::chat_completions::handle_responses,
                 anthropic::messages,
                 anthropic::count_tokens,
                 handle_models,
@@ -377,6 +379,9 @@ async fn dropping_queued_responses_releases_capacity_while_search_holds_the_slot
     drop(search);
     timeout(Duration::from_secs(1), pool.reserve().unwrap()).await.unwrap();
 }
+
+#[path = "responses_test.rs"]
+mod responses;
 
 // Exercise real ChatSession state without a model download or GPU.
 mod isolation {
@@ -531,7 +536,13 @@ mod isolation {
 
     async fn lora_client(pool: Arc<Pool<ChatSlot>>) -> Client {
         let mut adapters = Vec::new();
-        for (id, digest) in [("qwen4-pi", [1; 32]), ("qwen4-hermes", [2; 32])] {
+        for (id, digest) in [
+            ("qwen4-pi", [1; 32]),
+            ("qwen4-hermes", [2; 32]),
+            ("qwen4-loop-auto", [3; 32]),
+            ("qwen4-loop-t2", [4; 32]),
+            ("qwen4-loop-t3", [5; 32]),
+        ] {
             let instance = instance(Echo {
                 answer: Some(id),
                 ..Default::default()
@@ -552,8 +563,8 @@ mod isolation {
         let models = client.get("/v1/models").dispatch().await.into_json::<Value>().await.unwrap();
         let ids: Vec<_> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
         let base = "local";
-        assert_eq!(ids, [base, "qwen4-pi", "qwen4-hermes"]);
-        for requested in [None, Some(" "), Some(base), Some("qwen4-pi"), Some("qwen4-hermes")] {
+        assert_eq!(ids, [base, "qwen4-pi", "qwen4-hermes", "qwen4-loop-auto", "qwen4-loop-t2", "qwen4-loop-t3"]);
+        for requested in [None, Some(" ")].into_iter().chain(ids.into_iter().map(Some)) {
             let mut body = json!({"messages":[{"role":"user","content":"hello"}]});
             if let Some(id) = requested {
                 body["model"] = json!(id);
@@ -981,7 +992,7 @@ mod isolation {
         assert!(!identity::eligible(&backend, &key, address));
         assert!(identity::namespace(&backend, &key, Api::OpenAI).is_err());
         let guard = identity::ArtifactGuard::capture(root.path()).unwrap();
-        assert!(Routing::new(&backend, &key, address, store.clone(), &guard).is_err());
+        assert!(Routing::new(&backend, &key, address, store.clone(), &guard, Default::default()).is_err());
         let routing = Routing::for_test(store.clone(), [1; 32], [2; 32]);
         let chat_pool = Pool::with_cache(1, 0, 3, |_| Some(1), move || ChatSlot::new(backend.clone(), false)).unwrap();
         let id = Some("same session");
@@ -1118,6 +1129,30 @@ mod isolation {
     }
 
     #[tokio::test]
+    async fn new_user_turn_cannot_recover_excluded_reasoning_from_ram() {
+        use crate::server::ReasoningHistory::{Off, On, Scoped};
+
+        for policy in [On, Scoped, Off] {
+            let model = instance(Echo::default()).await;
+            let pool =
+                Pool::new(1, 0, move || ChatSlot::new(model.clone(), false).with_reasoning_history(policy)).unwrap();
+            let mut more = vec![ChatMessage::user().with_text("same".into())];
+            let (slot, _) = pool.admit().unwrap().await.chat(&more, None, true, None);
+            let (session, input) = slot.prepare_chat(more.clone(), None, true).await.unwrap();
+            let reply = session.reply(input, Default::default()).await.unwrap();
+            assert!(reply[0].message.reasoning().is_some());
+            drop(slot);
+            more.push(ChatMessage::assistant().with_text("same".into()));
+            more.push(ChatMessage::user().with_text("more".into()));
+            let (slot, status) = pool.admit().unwrap().await.chat(&more, None, true, None);
+            assert_eq!(status == dashboard::CacheStatus::Matched, policy == On);
+            let (_, input) = slot.prepare_chat(more.clone(), None, true).await.unwrap();
+            let start = if policy == On { 2 } else { 0 };
+            assert_eq!(input, more[start..]);
+        }
+    }
+
+    #[tokio::test]
     async fn reassignment_clears_omitted_reasoning_even_when_visible_messages_match() {
         for (old, new) in [(Some("A"), Some("B")), (Some("A"), None), (None, Some("B"))] {
             let pool = pool(1, 0).await;
@@ -1182,11 +1217,11 @@ mod isolation {
         assert_eq!(right.unwrap()[0].message.text().unwrap(), "B");
         let mut continuation = a.messages().await;
         continuation.push(user("more"));
-        assert_eq!(prepare_input(a, continuation, true).await.unwrap(), vec![user("more")]);
+        assert_eq!(prepare_input(a, continuation, true, Default::default()).await.unwrap(), vec![user("more")]);
         drop(first);
         let next = pool.reserve().unwrap().await;
         let session = next.session().await.unwrap();
-        assert_eq!(prepare_input(session, vec![user("C")], true).await.unwrap(), vec![user("C")]);
+        assert_eq!(prepare_input(session, vec![user("C")], true, Default::default()).await.unwrap(), vec![user("C")]);
         assert!(session.messages().await.is_empty());
         assert_eq!(b.messages().await[0], user("B"));
     }

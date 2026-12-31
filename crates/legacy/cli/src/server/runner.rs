@@ -17,11 +17,11 @@ use super::disk_cache::{
     identity::{self, ArtifactGuard, Routing},
     worker::DiskCache,
 };
-
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, anthropic,
+        ChatState, DecisionState, ReasoningHistory, ServerState, anthropic,
+        chat_completions::handle_responses,
         dashboard::{self, Dashboard},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
@@ -50,6 +50,7 @@ pub async fn run_server(
     model: String,
     pi_lora: Option<PathBuf>,
     hermes_lora: Option<PathBuf>,
+    loops: crate::LoopOptions,
     host: String,
     port: u16,
     max_parallel: usize,
@@ -58,6 +59,7 @@ pub async fn run_server(
     shared_prefix_mib: Option<usize>,
     tool_midpoint: bool,
     prefix_cache_disk_gib: u64,
+    preserve_thinking: ReasoningHistory,
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
@@ -93,12 +95,12 @@ pub async fn run_server(
 
     let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
 
-    if (pi_lora.is_some() || hermes_lora.is_some())
+    if (pi_lora.is_some() || hermes_lora.is_some() || loops.selected().next().is_some())
         && (!resolved.is_on_device()
             || !resolved.is_chat_capable()
             || resolved.identifier.rsplit('/').next() != Some("Qwen4-35B-A3B-M"))
     {
-        bail!("--pi-lora and --hermes-lora require a local Qwen4-35B-A3B-M chat model");
+        bail!("LoRA and loop adapters require a local Qwen4-35B-A3B-M chat model");
     }
 
     if permission_model.is_some() && !resolved.is_chat_capable() {
@@ -191,6 +193,17 @@ pub async fn run_server(
                 }));
             }
         }
+        for (id, path, passes) in loops.selected() {
+            let adapted = instance
+                .with_qwen4_loop(path, passes)
+                .with_context(|| format!("Failed to load {id} from {}", path.display()))?;
+            let digest = adapted.adapter_digest().context("The backend did not identify the loop adapter")?;
+            models.adapters.push(Arc::new(Adapter {
+                id,
+                instance: adapted,
+                digest,
+            }));
+        }
         let mut disk_metrics = dashboard::DiskMetrics {
             limit: disk_limit,
             disabled_reason: Some(if !prefix_cache {
@@ -218,7 +231,7 @@ pub async fn run_server(
                 let root = dirs::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join(".cache/uzu/prefix-cache");
                 let store = DiskStore::open(&root, disk_limit)?;
                 let hash = std::time::Instant::now();
-                let routing = Routing::new(&instance, &key, address, Arc::new(store), &guard)?;
+                let routing = Routing::new(&instance, &key, address, Arc::new(store), &guard, preserve_thinking)?;
                 Ok::<_, std::io::Error>((routing, hash.elapsed()))
             })
             .await;
@@ -311,7 +324,7 @@ pub async fn run_server(
             && budget > 0
             && identity::eligible(&instance, rocket.state::<ServerKey>().unwrap(), address);
         let create = move || {
-            let slot = ChatSlot::new(instance.clone(), measure_energy);
+            let slot = ChatSlot::new(instance.clone(), measure_energy).with_reasoning_history(preserve_thinking);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(worker) = &worker {
                 return slot.with_disk(worker.clone());
@@ -348,6 +361,7 @@ pub async fn run_server(
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let shared = None;
         let state = ChatState {
+            preserve_thinking,
             shared,
             routing,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -372,6 +386,7 @@ pub async fn run_server(
                 "/",
                 routes![
                     handle_chat_completions,
+                    handle_responses,
                     handle_models,
                     dashboard::page,
                     dashboard::metrics,
@@ -381,7 +396,13 @@ pub async fn run_server(
             )
             .mount(
                 "/v1",
-                routes![handle_chat_completions, handle_models, anthropic::messages, anthropic::count_tokens],
+                routes![
+                    handle_chat_completions,
+                    handle_responses,
+                    handle_models,
+                    anthropic::messages,
+                    anthropic::count_tokens
+                ],
             );
         let prefix_cache_enabled = if !prefix_cache {
             "disabled".to_string()
@@ -395,8 +416,10 @@ pub async fn run_server(
                 "Dashboard: http://{host}:{port}/dashboard\n",
                 "Chat capacity: {max_parallel} active, {queue_depth} waiting\n",
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
+                "Reasoning history: {preserve_thinking:?}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/messages and /v1/messages/count_tokens\n",
+                "   POST /v1/responses\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
             host = host,
@@ -404,6 +427,7 @@ pub async fn run_server(
             max_parallel = max_parallel,
             queue_depth = queue_depth,
             prefix_cache_enabled = prefix_cache_enabled,
+            preserve_thinking = preserve_thinking,
         );
         (rocket, "OpenAI and Anthropic-compatible server", details)
     };
@@ -465,6 +489,7 @@ async fn disk_cache_test_server() -> Result<()> {
         model,
         None,
         None,
+        crate::LoopOptions::default(),
         "127.0.0.1".into(),
         port,
         value("UZU_TEST_PARALLEL", "2").parse()?,
@@ -473,6 +498,7 @@ async fn disk_cache_test_server() -> Result<()> {
         std::env::var("UZU_TEST_SHARED_MIB").ok().map(|n| n.parse()).transpose()?,
         value("UZU_TEST_TOOL_MIDPOINT", "1") == "1",
         value("UZU_TEST_DISK_GIB", "32").parse()?,
+        ReasoningHistory::On,
         true,
         false,
         Some(42),

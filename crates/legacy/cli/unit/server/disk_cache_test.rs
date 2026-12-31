@@ -997,6 +997,15 @@ mod lifecycle {
             budget: usize,
             limit: u64,
         ) -> Self {
+            Self::with_policy(root, budget, limit, Default::default()).await
+        }
+
+        async fn with_policy(
+            root: &Path,
+            budget: usize,
+            limit: u64,
+            policy: crate::server::ReasoningHistory,
+        ) -> Self {
             let gates = Arc::new(Gates::default());
             let model = instance(gates.clone()).await;
             let store = Arc::new(DiskStore::open(root, limit).unwrap());
@@ -1008,7 +1017,7 @@ mod lifecycle {
                 1,
                 budget,
                 |slot: &ChatSlot| Some(usize::from(slot.eligible())),
-                move || ChatSlot::new(model.clone(), false).with_disk(worker.clone()),
+                move || ChatSlot::new(model.clone(), false).with_reasoning_history(policy).with_disk(worker.clone()),
             )
             .unwrap();
             disk.attach(&mut pool);
@@ -1277,6 +1286,42 @@ mod lifecycle {
             assert_eq!(server.routing.store.stats().entries, 2);
             assert!(server.lease(&more).await.0.disk_candidate().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_history_rejects_previous_turn_before_disk_import() {
+        use crate::server::ReasoningHistory::Scoped;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let id = Some("same session");
+        let mut messages = vec![
+            ChatMessage::system().with_reasoning_effort(ReasoningEffort::High),
+            ChatMessage::user().with_text("Question".into()),
+        ];
+        let lease = async |server: &Server, messages: &[ChatMessage]| {
+            server.pool.admit().unwrap().await.route(messages, id, true, Api::Anthropic, Some(&server.routing), None).0
+        };
+        let server = Server::with_policy(&root, 1, LIMIT, Scoped).await;
+        *server.gates.reply.lock().unwrap() = Some("one</think>Yes.<|im_end|>");
+        let slot = lease(&server, &messages).await;
+        let (chat, input) = slot.prepare_chat(messages.clone(), id, true).await.unwrap();
+        let result = chat.reply(input, Default::default()).await.unwrap();
+        slot.complete(result[0].finish_reason.as_ref(), Some(vec![]));
+        assert!(slot.saved_history().is_some());
+        drop(slot);
+        server.shutdown().await;
+        drop(server);
+
+        let server = Server::with_policy(&root, 1, LIMIT, Scoped).await;
+        messages.push(ChatMessage::assistant().with_text("Yes.".into()));
+        messages.push(ChatMessage::user().with_text("Next".into()));
+        let mut slot = lease(&server, &messages).await;
+        assert!(slot.disk_candidate().is_some());
+        assert!(!slot.restore(&messages, id).await.unwrap());
+        assert_eq!(server.gates.states.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(slot);
+        server.shutdown().await;
     }
 
     #[tokio::test]

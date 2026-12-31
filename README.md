@@ -71,10 +71,11 @@ mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 8080
 It exposes the following endpoints, available both at the root and under `/v1`:
 
 - `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
+- `POST /v1/responses` — stateless responses for Codex and other clients. Send the full conversation in `input` with `store` set to `false`. Use `stream` for server-sent events.
 - `GET /v1/models` — lists the available model IDs.
 
 Without adapters, OpenAI and Anthropic chat requests accept any nonempty model ID. Replies and streaming events use the ID from the request.
-If an OpenAI request omits the ID or leaves it blank, the reply uses the loaded model name.
+If a Chat Completions request omits the ID or leaves it blank, the reply uses the loaded model name. Responses requests require a model ID.
 Use the [Pi and Hermes adapters](#pi-and-hermes-adapters-for-qwen4) to select weights by model ID.
 
 For OpenAI tool calls, the server checks each function name against the tools selected for the current request.
@@ -99,6 +100,54 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
+
+### Looped Qwen4
+
+Use the local Uzu `Qwen4-35B-A3B-M` checkpoint on Apple silicon with Metal.
+Download only the adapter files. You do not need the MLX base weights.
+
+| Option | Server model ID | Passes through layers 12–27 |
+| --- | --- | --- |
+| `--loop-auto DIR` | `qwen4-loop-auto` | [Rapid-MLX](https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B-4bit-MLX) selects 1, 2 or 3 per token |
+| `--loop-t2 DIR` | `qwen4-loop-t2` | 2 with the [fixed adapter](https://github.com/internet-projects/looped-qwen4) |
+| `--loop-t3 DIR` | `qwen4-loop-t3` | 3 with the fixed adapter |
+
+For adaptive chat, run the following commands from the repository root.
+
+```bash
+model="$HOME/.cache/uzu/models/trymirai/Qwen4-35B-A3B-M"
+adapters="$HOME/.cache/uzu/adapters"
+hf download rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B-4bit-MLX \
+    loop_adapter_mlx.json loop_adapter_mlx.safetensors \
+    --revision 1a214132c88f469863e498605bc7aa27439ddbc3 --local-dir "$adapters/qwen4-adaptive"
+cargo build --release -p cli
+./target/release/cli --model "$model" --loop-auto "$adapters/qwen4-adaptive" \
+    --message "What is the capital of France?"
+```
+
+Omit `--message` for interactive chat. Select one adapter for chat.
+For a server, enable any combination of adapters. To add both fixed modes, run the following commands.
+
+```bash
+hf download sliderforthewin/Looped-Qwen4-35B-A3B \
+    --revision bdabe89eb9e7092e92821529d646ede5bf5c368d \
+    --include 'mlx/default_t[23]/loop_adapter_mlx.*' --local-dir "$adapters/qwen4-loop"
+./target/release/cli server --model "$model" --host 127.0.0.1 --port 8000 \
+    --loop-auto "$adapters/qwen4-adaptive" \
+    --loop-t2 "$adapters/qwen4-loop" --loop-t3 "$adapters/qwen4-loop"
+```
+
+Use the model ID from `GET /v1/models` in an OpenAI or Anthropic request.
+The original model ID still selects one pass. Each ID has its own prefix cache.
+All IDs share the base weights. Loop requests can share decode batches with each other after layer 27.
+Loop modes disable DFlash and can generate text more slowly, even when many tokens exit after one pass.
+For faster generation, use the base model or a Pi or Hermes adapter.
+
+Adaptive mode measures disagreement between the four residual streams after layer 27.
+It uses the two thresholds in the adapter file. Only the first pass updates the core cache.
+During prompt processing, extra passes run for a whole chunk if any token needs them.
+Each token keeps its selected output. Fixed modes keep separate caches for each pass.
+The thresholds came from an MLX model. The distribution of pass counts can differ on Uzu.
 
 ### Pi and Hermes adapters for Qwen4
 
@@ -131,6 +180,52 @@ With either adapter enabled, the server rejects unknown IDs with HTTP 400 before
 All IDs share the base weights, the configured draft, the queue and the cache budget.
 Each adapter has separate conversation and prompt caches. In this example, the permission reviewer always uses the base model.
 Restart the server to change an adapter.
+
+### Codex CLI
+
+Start the server with the Pi adapter. For the local launcher, use `./runme.sh`.
+Save the following settings in `~/.codex/uzu.config.toml`.
+
+```toml
+model = "qwen4-pi"
+model_provider = "uzu"
+model_reasoning_effort = "low"
+web_search = "disabled"
+
+[model_providers.uzu]
+name = "Uzu"
+base_url = "http://localhost:18085/v1"
+wire_api = "responses"
+env_key = "MIRAI_SERVER_API_KEY"
+```
+
+Set `MIRAI_SERVER_API_KEY` in the client shell to the same value as the server key. Run `codex -p uzu`.
+If you use another model or port, change the model ID and URL in the profile.
+
+Uzu supports text, image input, function calls, tool namespaces and custom tools with text input.
+It sends a tool call after the model completes the call. The client runs the tool and returns the result in the next request.
+Uzu does not store response IDs for later retrieval. It does not support `previous_response_id`, background requests or hosted tools.
+
+### Reasoning history
+
+Use `--preserve-thinking` to control which assistant reasoning blocks Uzu includes in the next prompt.
+The setting applies to all models on the server, including OpenAI and Anthropic requests and Anthropic token counts.
+
+| Mode | Reasoning in the next prompt |
+| --- | --- |
+| `on` (default) | Keep previous reasoning. Uzu can recover omitted reasoning from a matching cached conversation. |
+| `scoped` | Keep reasoning after the last user message, including tool exchanges. |
+| `off` | Remove all previous assistant reasoning. |
+
+For example, to remove previous reasoning when you start the local server, run
+
+```bash
+./runme.sh --preserve-thinking off
+```
+
+The model can still reason about the current request. Uzu keeps visible text, tool calls and tool results.
+Each mode has separate disk cache entries. If a cached conversation contains excluded reasoning, Uzu must process the prompt again.
+It can still reuse matching prompt prefixes.
 
 ### Parallel chat requests
 

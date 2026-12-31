@@ -11,8 +11,8 @@ use uzu::{
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::disk_cache::worker::DiskCache;
-
 use super::{
+    ReasoningHistory,
     chat_completions::{extends_history, prepare_input},
     dashboard::{Api, CacheStatus},
     disk_cache::identity::{Candidates, History, HistoryKey, Routing},
@@ -72,6 +72,7 @@ pub(super) struct ChatSlot {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pending: Option<super::disk_cache::Pending>,
     instance: ChatInstance,
+    pub(super) preserve_thinking: ReasoningHistory,
     digest: Option<[u8; 32]>,
     measure_energy: bool,
     chat: OnceCell<ChatSession>,
@@ -90,7 +91,8 @@ impl ChatSlot {
             disk: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pending: None,
-            digest: instance.lora_digest(),
+            digest: instance.adapter_digest(),
+            preserve_thinking: ReasoningHistory::On,
             instance,
             measure_energy,
             chat: OnceCell::new(),
@@ -98,6 +100,14 @@ impl ChatSlot {
             route: StdMutex::default(),
             review: Arc::default(),
         }
+    }
+
+    pub fn with_reasoning_history(
+        mut self,
+        policy: ReasoningHistory,
+    ) -> Self {
+        self.preserve_thinking = policy;
+        self
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -146,7 +156,8 @@ impl ChatSlot {
         &self,
         session_id: Option<&str>,
     ) -> Self {
-        let mut fresh = Self::new(self.instance.clone(), self.measure_energy);
+        let mut fresh =
+            Self::new(self.instance.clone(), self.measure_energy).with_reasoning_history(self.preserve_thinking);
         fresh.disk = self.disk.clone();
         fresh.digest = self.digest;
         let (namespace, id) = self.disk_candidate().unwrap();
@@ -170,7 +181,9 @@ impl ChatSlot {
         let Some(chat) = self.chat.get() else {
             return Some(0);
         };
-        if chat.try_with_messages(|history| history.is_empty())? {
+        // Off can never reuse a state that contains generated reasoning. Drop
+        // it before charging the idle budget or exporting a disk snapshot.
+        if chat.try_with_messages(|history| history.is_empty() || !self.preserve_thinking.permits(history, history))? {
             return Some(0);
         }
         chat.try_cache_bytes()
@@ -216,7 +229,8 @@ impl ChatSlot {
             return Err(incoming);
         }
         let suffix = session.validate_continuation(incoming, |messages, saved| {
-            history.matches_candidate(messages, session_id, saved, key)
+            self.preserve_thinking.permits(messages, saved)
+                && history.matches_candidate(messages, session_id, saved, key)
         })?;
         // An admitted request owns this fresh slot until generation and review finish.
         assert!(self.chat.set(session).is_ok());
@@ -291,7 +305,9 @@ impl ChatSlot {
                 }
                 let key = route.ready.take();
                 session.validate_continuation(messages, |incoming, saved| {
-                    key.is_some() && route.history.matches_history(incoming, session_id, saved)
+                    key.is_some()
+                        && self.preserve_thinking.permits(incoming, saved)
+                        && route.history.matches_history(incoming, session_id, saved)
                 })
             };
             return match result {
@@ -309,7 +325,7 @@ impl ChatSlot {
         let input = if fresh {
             messages
         } else {
-            prepare_input(session, messages, prefix_cache && same_session).await?
+            prepare_input(session, messages, prefix_cache && same_session, self.preserve_thinking).await?
         };
         if !same_session {
             *self.session_id.lock().unwrap() = session_id.map(str::to_owned);
@@ -425,7 +441,7 @@ impl Admission<ChatSlot> {
                     return None;
                 }
                 slot.chat.get()?.try_with_messages(|history| {
-                    if extends_history(messages, history) {
+                    if extends_history(messages, history) && slot.preserve_thinking.permits(messages, history) {
                         status = CacheStatus::Matched;
                         Some(history.len())
                     } else {

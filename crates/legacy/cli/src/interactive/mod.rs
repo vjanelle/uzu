@@ -26,10 +26,11 @@ pub async fn run_interactive(
     reasoning_effort: Option<ReasoningEffort>,
     seed: Option<i64>,
     no_tools: bool,
+    loops: crate::LoopOptions,
 ) -> anyhow::Result<()> {
     let engine_config = EngineConfig::from_env();
     let application = CliApplication::create(engine_config).await?;
-    let result = application.run_with_model(model, reasoning_effort, seed, no_tools).await;
+    let result = application.run_with_model(model, reasoning_effort, seed, no_tools, loops).await;
     stop_downloads(application.engine()).await;
     Ok(result?)
 }

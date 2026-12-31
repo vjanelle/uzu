@@ -224,12 +224,13 @@ impl Routing {
         address: IpAddr,
         store: Arc<super::DiskStore>,
         before_load: &ArtifactGuard,
+        preserve_thinking: crate::server::ReasoningHistory,
     ) -> io::Result<Self> {
         if !server_key.permits_disk(address) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // The two APIs share a single pass over the weights.
-        let key = before_load.model_key(instance)?;
+        let key = preserve_thinking.namespace(before_load.model_key(instance)?);
         Ok(Self {
             store,
             openai: scope(&key, server_key, Api::OpenAI),
