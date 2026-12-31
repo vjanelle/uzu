@@ -43,6 +43,7 @@ use crate::engine::bridge::{
         decode_images, error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
         grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, stream_error_to_backend_error,
     },
+    qwen4_tools::Qwen4ToolGrammars,
 };
 
 #[derive(Clone)]
@@ -56,6 +57,7 @@ pub struct UzuChatTokenBackendInstance<B: Backend> {
     image_pad_token_id: Option<u64>,
     max_context_length: Option<u32>,
     sampling_defaults: SamplingParameters,
+    tool_grammars: Arc<Qwen4ToolGrammars>,
 }
 
 impl<B: Backend> UzuChatTokenBackendInstance<B> {
@@ -89,6 +91,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             image_pad_token_id: None,
             max_context_length,
             sampling_defaults,
+            tool_grammars: Arc::default(),
         })
     }
 }
@@ -151,6 +154,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             prefill_boundaries,
             reply: config,
             grammar_trigger,
+            qwen4_tools,
         } = config;
         let token_limit = config.token_limit.map(|count| count as usize);
 
@@ -162,16 +166,19 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 &input.tokens,
                 self.model.tokenizer(),
             );
-            match get_grammar(grammar_config, self.model.tokenizer(), &self.stop_token_ids, trigger_token_sequence) {
-                Ok(grammar) => Some(grammar),
-                Err(err) => {
-                    return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
-                        message: err.to_string(),
-                    })));
-                },
-            }
+            get_grammar(grammar_config, self.model.tokenizer(), &self.stop_token_ids, trigger_token_sequence)
+                .map(Some)
+                .map_err(|err| err.to_string())
         } else {
-            None
+            self.tool_grammars.for_request(self.model.tokenizer(), &self.stop_token_ids, &qwen4_tools)
+        };
+        let grammar = match grammar {
+            Ok(grammar) => grammar,
+            Err(message) => {
+                return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
+                    message,
+                })));
+            },
         };
 
         let model_state = state.value.get_mut();

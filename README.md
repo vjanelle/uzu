@@ -83,6 +83,12 @@ For OpenAI tool calls, the server checks each function name against the tools se
 For streaming replies, wait for the final `tool_calls` finish reason before executing any call.
 Discard the entire batch if the stream reports an error or ends early.
 
+For local Qwen4 models, Uzu constrains generation inside `<tool_call>` using the active function names and parameter schemas.
+Reasoning and ordinary text can still precede a call. A reply can contain multiple calls.
+Send the current tools on every request, including after conversation compaction.
+Uzu reuses compiled grammars across cache hits and creates a new matcher for each reply.
+An explicit response grammar such as `json_schema` takes precedence.
+
 Both chat APIs reject a request if its history ends with five consecutive identical tool exchanges.
 The server compares tool names, arguments and results. It uses call IDs only to match results within each turn.
 For parallel calls, the full set must match in call order. Results can arrive in any order.

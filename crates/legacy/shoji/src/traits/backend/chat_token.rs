@@ -5,7 +5,7 @@ use tokenizers::Tokenizer;
 use crate::{
     traits::backend::{Error, Instance as InstanceTrait},
     types::{
-        basic::SamplingParameters,
+        basic::{SamplingParameters, ToolNamespace},
         session::chat::{ChatConfig, ChatReplyConfig},
     },
 };
@@ -35,6 +35,8 @@ pub struct StreamConfig {
     pub reply: ChatReplyConfig,
     /// Generated marker after which grammar constraints apply; absent means immediate enforcement.
     pub grammar_trigger: Option<String>,
+    /// Active declarations for Qwen4 XML calls, including any cached prompt prefix.
+    pub qwen4_tools: Vec<ToolNamespace>,
 }
 
 pub struct StreamImage {

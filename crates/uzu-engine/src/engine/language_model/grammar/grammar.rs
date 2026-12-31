@@ -3,6 +3,41 @@ use xgrammar::{GrammarCompiler, GrammarMatcher, TokenizerInfo, get_bitmask_size}
 
 use crate::engine::language_model::grammar::{GrammarConfig, GrammarError, engagement::GrammarEngagementState};
 
+/// Share tokenizer preprocessing and compiled structural tags across requests
+/// for one model. Each generation needs its own matcher and rollback history.
+pub struct StructuralTagCompiler {
+    compiler: GrammarCompiler,
+    bitmask_size: usize,
+}
+
+impl StructuralTagCompiler {
+    pub fn new(
+        tokenizer: &Tokenizer,
+        stop_token_ids: &[i32],
+    ) -> Result<Self, GrammarError> {
+        let info =
+            TokenizerInfo::from_huggingface(tokenizer, None, Some(stop_token_ids)).map_err(GrammarError::XGrammar)?;
+        Ok(Self {
+            bitmask_size: get_bitmask_size(info.vocab_size()) as usize,
+            compiler: GrammarCompiler::new(info, 4, true, 128 * 1024 * 1024),
+        })
+    }
+
+    pub fn compile(
+        &self,
+        tags: &str,
+    ) -> Result<Grammar, GrammarError> {
+        let compiled = self.compiler.compile_structural_tag(tags)?;
+        // Free text is a complete match even before the first call. Only an
+        // actual stop token should terminate a response with optional calls.
+        Ok(Grammar {
+            bitmask_size: self.bitmask_size,
+            matcher: GrammarMatcher::from_compiled_grammar(&compiled, false),
+            engagement_state: GrammarEngagementState::Always,
+        })
+    }
+}
+
 pub struct Grammar {
     bitmask_size: usize,
     matcher: GrammarMatcher,

@@ -4,5 +4,6 @@ mod chat_token_state;
 mod classification_backend;
 mod decision_backend;
 mod helpers;
+mod qwen4_tools;
 
 pub use backend::UzuLlmBackend;

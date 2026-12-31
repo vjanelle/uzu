@@ -270,6 +270,13 @@ impl Session {
             prefill_boundaries,
             reply: config.clone(),
             grammar_trigger: self.encoding.grammar_trigger().map(str::to_owned),
+            // The token suffix can omit the entire tools frame on a cache hit.
+            // Use the full messages handed to the renderer on every turn.
+            qwen4_tools: if self.qwen4 && config.grammar.is_none() {
+                input.iter().flat_map(ChatMessage::tool_namespaces).collect()
+            } else {
+                Vec::new()
+            },
         };
         let stream = instance.stream(&self.input, self.state.as_mut(), stream_config, cancel_token.clone());
 
