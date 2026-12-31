@@ -77,6 +77,18 @@ pub trait Instance:
         Err(format!("This backend does not support the LoRA adapter at {}", path.display()).into())
     }
 
+    fn with_qwen4_loop(
+        &self,
+        path: &Path,
+        _fixed_passes: Option<usize>,
+    ) -> Result<Box<dyn Instance>, Error> {
+        Err(format!("This backend does not support the Qwen4 loop adapter at {}", path.display()).into())
+    }
+
+    fn adapter_digest(&self) -> Option<[u8; 32]> {
+        self.lora_digest()
+    }
+
     fn lora_digest(&self) -> Option<[u8; 32]> {
         None
     }

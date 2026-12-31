@@ -30,6 +30,11 @@ include!(concat!(env!("OUT_DIR"), "/traits.rs"));
 
 pub trait Kernels<B: Backend>: Sized {
     autogen_kernels!();
+
+    fn qwen4_loop(_context: &B::Context) -> Result<Option<Box<dyn gated_residual::Qwen4LoopKernels<B>>>, B::Error> {
+        Ok(None)
+    }
+
     type AttentionKernel: attention::AttentionKernel<B>;
     type IndexerKernel: indexer::IndexerKernel<B>;
     type DeltaNetChunkedPrefill: delta_net_chunked_prefill::DeltaNetChunkedPrefill<B>;

@@ -217,6 +217,24 @@ impl<B: Backend> AttentionState<B> {
         Ok(())
     }
 
+    // Preserve only tiles touched by the new rows. The accepted prefix stays in place.
+    pub(crate) fn visit_loop_suffix(
+        &mut self,
+        rows: u32,
+        mut visit: impl FnMut(&mut dyn GpuBuffer<B>, std::ops::Range<usize>) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
+        let layout = self.kv.layout;
+        let prefix = self.cache.prefix_len();
+        let start = prefix - prefix % layout.key_alignment;
+        let codes = layout.code_bytes(start)..layout.code_bytes(prefix + rows);
+        let scales = layout.scale_bytes(start)..layout.scale_bytes(prefix + rows);
+        visit(self.kv.k_codes.as_mut(), codes.clone())?;
+        visit(self.kv.v_codes.as_mut(), codes)?;
+        visit(self.kv.k_scales.as_mut(), scales.clone())?;
+        visit(self.kv.v_scales.as_mut(), scales)?;
+        self.indexer.as_mut().unwrap().visit_draft(rows as usize, &mut visit)
+    }
+
     pub fn cache(&self) -> KVCacheState {
         self.cache
     }

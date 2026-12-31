@@ -1,6 +1,8 @@
 use crate::backends::{
     common::{
-        Kernels, gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, kernel::tree_verify_blocks::TreeVerifyBlocks,
+        Kernels,
+        gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
+        kernel::{gated_residual::Qwen4LoopKernels, tree_verify_blocks::TreeVerifyBlocks},
     },
     metal::{
         Metal,
@@ -35,6 +37,13 @@ pub struct MetalKernels;
 
 impl Kernels<Metal> for MetalKernels {
     autogen_kernels!();
+
+    fn qwen4_loop(
+        context: &super::context::MetalContext
+    ) -> Result<Option<Box<dyn Qwen4LoopKernels<Metal>>>, super::error::MetalError> {
+        Ok(Some(Box::new(gated_residual::LoopKernels::new(context)?)))
+    }
+
     type AttentionKernel = attention::AttentionMetalKernel;
     type IndexerKernel = indexer::IndexerMetalKernel;
     type DeltaNetChunkedPrefill = gdn::chunked::MetalDeltaNetChunkedPrefill;

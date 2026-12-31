@@ -89,6 +89,28 @@ impl ChatInstance {
         })
     }
 
+    /// Use the adaptive adapter when fixed_passes is None.
+    pub fn with_qwen4_loop(
+        &self,
+        path: &Path,
+        fixed_passes: Option<usize>,
+    ) -> Result<Self, ChatSessionError> {
+        let ChatInstanceKind::Token(instance) = &self.kind else {
+            return Err(ChatSessionError::backend("Looped Qwen4 requires a token backend"));
+        };
+        Ok(Self {
+            kind: ChatInstanceKind::Token(Arc::from(instance.with_qwen4_loop(path, fixed_passes)?)),
+            ..self.clone()
+        })
+    }
+
+    pub fn adapter_digest(&self) -> Option<[u8; 32]> {
+        match &self.kind {
+            ChatInstanceKind::Token(instance) => instance.adapter_digest(),
+            ChatInstanceKind::Message(_) => None,
+        }
+    }
+
     /// Identify the adapter configuration and weights. The base model has no digest.
     pub fn lora_digest(&self) -> Option<[u8; 32]> {
         match &self.kind {

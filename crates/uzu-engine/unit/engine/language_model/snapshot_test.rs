@@ -537,3 +537,149 @@ fn lora_cache_only_matches_full_attention() {
     };
     assert!(run(true) == run(false), "cache-only attention changed the next logits");
 }
+
+#[uzu_test]
+#[ignore]
+fn qwen4_loop_inference_and_restore() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let cache = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters");
+    let prompt = model
+        .tokenizer()
+        .encode("The capital of France is", false)
+        .unwrap()
+        .get_ids()
+        .iter()
+        .map(|&id| id as u64)
+        .collect::<Vec<_>>();
+    for fixed in [None, Some(2), Some(3)] {
+        let path = cache.join(if fixed.is_none() {
+            "qwen4-adaptive"
+        } else {
+            "qwen4-loop"
+        });
+        let adapter = model.load_qwen4_loop(&path, fixed).unwrap();
+        let fresh = || model.create_empty_state_with_loop(Some(1024), 42, adapter.clone()).unwrap();
+        let mut state = fresh();
+        let tokens = turn(&runtime, &model, &mut state, &prompt);
+        let text = model.tokenizer().decode(&tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(), false).unwrap();
+        println!("loop={fixed:?}, output={text:?}, passes={:?}", state.loop_counts());
+        assert_eq!(state.loop_counts().iter().sum::<u64>(), state.tokens().len() as u64);
+        if let Some(n) = fixed {
+            assert_eq!(state.loop_counts()[n - 1], state.tokens().len() as u64);
+        }
+        let mut data = Vec::new();
+        model.write_snapshot(&mut state, &mut data).unwrap();
+        let mut base = model.create_empty_state(Some(1024), 42).unwrap();
+        assert!(model.read_snapshot(&mut base, &mut data.as_slice()).is_err());
+        let mut restored = fresh();
+        model.read_snapshot(&mut restored, &mut data.as_slice()).unwrap();
+        assert_eq!(turn(&runtime, &model, &mut state, &prompt), turn(&runtime, &model, &mut restored, &prompt));
+    }
+}
+
+#[uzu_test]
+#[ignore]
+fn qwen4_loop_commits_only_first_pass() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let cache = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters/qwen4-adaptive");
+    let mut adapter = model.load_qwen4_loop(&cache, None).unwrap();
+    let mut snapshot = |threshold| {
+        // Force either immediate exit or full depth with exactly the same inputs and weights.
+        std::sync::Arc::get_mut(&mut adapter).unwrap().thresholds = Some([threshold; 2]);
+        let mut state = model.create_empty_state_with_loop(Some(1024), 42, adapter.clone()).unwrap();
+        for chunk in [&[101u64; 35][..], &[102; 7][..], &[103][..]] {
+            assert!(
+                runtime
+                    .block_on(LanguageModelStream::prefill_checkpoint(&model, chunk, &mut state, &|| false))
+                    .unwrap()
+            );
+        }
+        let mut data = Vec::new();
+        model.write_snapshot(&mut state, &mut data).unwrap();
+        (data, state.loop_counts())
+    };
+    let (short, one) = snapshot(4.);
+    let (deep, three) = snapshot(0.);
+    assert_eq!(one, [43, 0, 0]);
+    assert_eq!(three, [0, 0, 43]);
+    let coda = [b"MIXR".as_slice(), &28u64.to_le_bytes()].concat();
+    let end = short.windows(coda.len()).position(|w| w == coda).unwrap();
+    assert!(short[..end] == deep[..end], "Extra passes changed the first-pass state");
+    assert!(short[end..] != deep[end..], "Extra passes did not affect the coda");
+}
+
+#[uzu_test]
+#[ignore]
+fn qwen4_loop_shared_suffix_matches_solo() {
+    let runtime = Runtime::new().unwrap();
+    let engine = block_on(Engine::<Metal>::new()).unwrap();
+    let model = runtime.block_on(engine.load_language_model(&get_test_model_path())).unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/uzu/adapters");
+    let adapters = [
+        model.load_qwen4_loop(&root.join("qwen4-adaptive"), None).unwrap(),
+        model.load_qwen4_loop(&root.join("qwen4-loop"), Some(2)).unwrap(),
+        model.load_qwen4_loop(&root.join("qwen4-loop"), Some(3)).unwrap(),
+    ];
+    let ctx = &engine.context;
+    let run = |batch: bool| {
+        let pool = ctx.create_allocation_pool();
+        let mut cmd = ctx.create_command_buffer(None, Some(pool.clone())).unwrap();
+        let mut states =
+            adapters.each_ref().map(|a| model.create_empty_state_with_loop(Some(512), 42, a.clone()).unwrap());
+        let topology = BatchTopology::flat(1);
+        let mut passes = Vec::new();
+        let mut outputs = Vec::new();
+        for (i, state) in states.iter_mut().enumerate() {
+            let token = [91 + i as u32];
+            let cache = &mut state.transformer_state;
+            cache.prepare(0, 1).unwrap();
+            model.decoder.prepare_ngram_rows(cache, &token, None).unwrap();
+            let ids = cmd.allocate_constant_from_slice(&token).unwrap();
+            let mut pass = model.decoder.begin(&ids, &topology, Some((0..1).into()), &mut cmd).unwrap();
+            drop(ids);
+            pass.transformer = block_on(model.decoder.transformer().encode_loop(
+                pass.transformer,
+                &topology,
+                cache,
+                &adapters[i],
+                &mut state.loop_counts,
+                &pool,
+                None,
+                &mut cmd,
+            ))
+            .unwrap();
+            if batch {
+                let pass = model.decoder.encode_batch_prefix(pass, &topology, cache, &mut cmd).unwrap();
+                passes.push((pass, &topology, cache));
+            } else {
+                outputs.push(model.decoder.finish(pass, &topology, cache, &mut cmd).unwrap());
+            }
+        }
+        if batch {
+            outputs = model.decoder.finish_batch(passes, &mut cmd).unwrap();
+        }
+        let buffers: Vec<_> = outputs
+            .into_iter()
+            .map(|output| {
+                assert!(output.hidden_features.is_empty());
+                let size = model.vocab_size * size_of::<bf16>();
+                let mut gpu = ctx.create_buffer_gpu(size).unwrap();
+                cmd.encode_copy((&output.logits.unwrap()).subrange(..size), &mut gpu);
+                gpu
+            })
+            .collect();
+        block_on(cmd.end_encoding().submit().wait_until_completed()).unwrap();
+        buffers.iter().map(|b| block_on(ctx.copyout::<bf16>(b)).unwrap()).collect::<Vec<_>>()
+    };
+    let solo = run(false);
+    let shared = run(true);
+    assert_eq!(shared.len(), adapters.len());
+    for (i, (a, b)) in solo.iter().zip(&shared).enumerate() {
+        let kl = kl_divergence(a, b);
+        assert!(kl < 0.025, "lane {i} diverged from solo decode, KL {kl}");
+    }
+}

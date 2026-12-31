@@ -116,13 +116,15 @@ impl<'a, B: Backend> Snapshot<'a, B> {
         check(state.owner.ptr_eq(&Arc::downgrade(model.tokenizer())))?;
         let capacity = state.max_context_length.ok_or_else(invalid)?;
         // Keep base snapshots byte-compatible. Reject a different selection before restoring any payload.
-        let version = if state.lora_digest.is_some() {
+        let version = if state.loop_adapter.is_some() {
+            3
+        } else if state.lora_digest.is_some() {
             2
         } else {
             1
         };
         self.section(b"UZUM", &[version, capacity.into(), model.vocab_size as u64])?;
-        if let Some(digest) = state.lora_digest {
+        if let Some(digest) = state.adapter_digest() {
             check(self.value(digest)? == digest)?;
         }
         let count = u32::from_le_bytes(self.value(state.transformer_state.context_length().to_le_bytes())?);
@@ -152,11 +154,13 @@ impl<'a, B: Backend> Snapshot<'a, B> {
             MaybeMut::Mut(s) => TransformerState::snapshot(MaybeMut::Mut(&mut s.transformer_state), self, &s.tokens)?,
             MaybeMut::Const(s) => TransformerState::snapshot(MaybeMut::Const(&s.transformer_state), self, &s.tokens)?,
         }
-        let draft = match &mut state {
-            MaybeMut::Mut(s) => MaybeMut::Mut(s.speculator_state.as_mut().ok_or_else(invalid)?),
-            MaybeMut::Const(s) => MaybeMut::Const(s.speculator_state.as_ref().ok_or_else(invalid)?),
-        };
-        DraftState::snapshot(draft, self, count, capacity)?;
+        if state.loop_adapter.is_none() {
+            let draft = match &mut state {
+                MaybeMut::Mut(s) => MaybeMut::Mut(s.speculator_state.as_mut().ok_or_else(invalid)?),
+                MaybeMut::Const(s) => MaybeMut::Const(s.speculator_state.as_ref().ok_or_else(invalid)?),
+            };
+            DraftState::snapshot(draft, self, count, capacity)?;
+        }
         self.flush_transfers()?;
         self.section(b"DONE", &[self.length])?;
         if let Stream::Import(input) = &mut self.stream {

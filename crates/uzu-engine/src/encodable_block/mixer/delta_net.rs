@@ -52,6 +52,7 @@ pub struct DeltaNetState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
     ssm_state: B::GlobalGpuBuffer,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
+    loop_input: Option<[B::ScratchBuffer; 2]>,
     state_advance: <B::Kernels as Kernels<B>>::StateAdvanceKernel,
     conv_dim: u32,
     total_proj_dim: u32,
@@ -59,6 +60,29 @@ pub struct DeltaNetState<B: Backend> {
 }
 
 impl<B: Backend> DeltaNetState<B> {
+    pub(crate) fn loop_input(
+        &self,
+        cmd: &mut B::Encoder,
+    ) -> Result<[B::ScratchBuffer; 2], B::Error> {
+        let mut save = |buf: &B::GlobalGpuBuffer| {
+            let mut scratch = cmd.allocate_scratch(buf.size())?;
+            if self.is_empty {
+                cmd.encode_fill(&mut scratch, 0);
+            } else {
+                cmd.encode_copy(buf, &mut scratch);
+            }
+            Ok(scratch)
+        };
+        Ok([save(&self.conv_state)?, save(&self.ssm_state)?])
+    }
+
+    pub(crate) fn set_loop_input(
+        &mut self,
+        input: [B::ScratchBuffer; 2],
+    ) {
+        self.loop_input = Some(input);
+    }
+
     pub(crate) fn snapshot(
         mut state: MaybeMut<'_, Self>,
         snapshot: &mut crate::engine::language_model::snapshot::Snapshot<'_, B>,
@@ -669,6 +693,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             conv_state,
             ssm_state,
             suffix_status: None,
+            loop_input: None,
             state_advance,
             conv_dim: self.conv_dim,
             total_proj_dim: self.total_proj_dim,
@@ -698,6 +723,11 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             panic!("delta net doesn't support immutable state");
         };
 
+        // Extra adaptive passes start at the pre-chunk state and discard their writes.
+        if let Some([mut conv, mut ssm]) = state.loop_input.take() {
+            let projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
+            return self.encode_flat(projected, batch_dim.size(), &mut conv, &mut ssm, command_buffer);
+        }
         assert!(state.suffix_status.is_none(), "delta net called with state with an unaccepted suffix");
 
         if state.is_empty {

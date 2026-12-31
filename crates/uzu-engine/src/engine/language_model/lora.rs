@@ -1,20 +1,16 @@
 use std::{
-    collections::BTreeMap,
-    fmt, fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use half::bf16;
-use serde::{
-    Deserialize, Deserializer,
-    de::{DeserializeSeed, Error, MapAccess, Visitor},
-};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use super::LanguageModel;
+use super::{
+    LanguageModel,
+    adapter_file::{AdapterTensors, object, read_file},
+};
 use crate::{
     backends::common::Backend,
     config::{
@@ -112,7 +108,7 @@ impl<B: Backend> LanguageModel<B> {
         if !cfg!(all(backend = "metal", target_os = "macos", target_arch = "aarch64")) || B::NAME != "metal" {
             return Err(config_error("Qwen4 LoRA requires Metal on Apple silicon".into()));
         }
-        self.lora_compatibility.clone().map_err(config_error)?;
+        self.qwen4_compatibility.clone().map_err(config_error)?;
         let config = read_file(&config_path, 64 * 1024).map_err(config_error)?;
         validate_config(&config).map_err(config_error)?;
         let weights = read_file(&weights_path, 28 * 1024 * 1024).map_err(weights_error)?;
@@ -136,77 +132,6 @@ impl<B: Backend> LanguageModel<B> {
             digest: *hash.finalize().as_bytes(),
         }))
     }
-}
-
-fn read_file(
-    path: &Path,
-    limit: u64,
-) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("File exceeds {limit} bytes"));
-    }
-    Ok(bytes)
-}
-
-// Reject repeated tensor names and configuration keys. Value alone keeps the last occurrence.
-fn object(
-    bytes: &[u8],
-    header: bool,
-) -> Result<serde_json::Map<String, Value>, String> {
-    struct Unique {
-        header: bool,
-    }
-    impl<'de> DeserializeSeed<'de> for Unique {
-        type Value = serde_json::Map<String, Value>;
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            parser: D,
-        ) -> Result<Self::Value, D::Error> {
-            parser.deserialize_map(self)
-        }
-    }
-    impl<'de> Visitor<'de> for Unique {
-        type Value = serde_json::Map<String, Value>;
-        fn expecting(
-            &self,
-            f: &mut fmt::Formatter<'_>,
-        ) -> fmt::Result {
-            f.write_str("a JSON object")
-        }
-        fn visit_map<A: MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut result = serde_json::Map::new();
-            while let Some(name) = map.next_key::<String>()? {
-                let value = if self.header {
-                    // Every header entry is an object. Check keys before Value can discard duplicates.
-                    let fields = map
-                        .next_value_seed(Unique {
-                            header: false,
-                        })
-                        .map_err(|e| A::Error::custom(format!("{name}: {e}")))?;
-                    Value::Object(fields)
-                } else {
-                    map.next_value()?
-                };
-                if result.insert(name.clone(), value).is_some() {
-                    return Err(A::Error::custom(format!("Duplicate key {name}")));
-                }
-            }
-            Ok(result)
-        }
-    }
-    let mut parser = serde_json::Deserializer::from_slice(bytes);
-    let values = parser
-        .deserialize_map(Unique {
-            header,
-        })
-        .map_err(|e| e.to_string())?;
-    parser.end().map_err(|e| e.to_string())?;
-    Ok(values)
 }
 
 fn validate_config(bytes: &[u8]) -> Result<(), String> {
@@ -267,14 +192,6 @@ fn validate_config(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tensor {
-    shape: [usize; 2],
-    dtype: String,
-    data_offsets: [usize; 2],
-}
-
 // Metal uses BF16. Fold alpha/rank (64/32) into B before upload.
 fn bf16_weights(
     weights: impl Iterator<Item = f32>,
@@ -289,14 +206,7 @@ fn bf16_weights(
 }
 
 fn read_tensors(bytes: &[u8]) -> Result<Vec<LayerWeights>, String> {
-    let (size, contents) = bytes.split_first_chunk::<8>().ok_or("Missing safetensors header")?;
-    let length = usize::try_from(u64::from_le_bytes(*size)).map_err(|_| "Invalid header length")?;
-    let (header, data) = contents.split_at_checked(length).ok_or("Invalid header length")?;
-    let mut tensors = object(header, true)?;
-    if let Some(meta) = tensors.remove("__metadata__") {
-        serde_json::from_value::<BTreeMap<String, String>>(meta).map_err(|e| format!("Invalid __metadata__: {e}"))?;
-    }
-    let mut spans = Vec::new();
+    let mut tensors = AdapterTensors::new(bytes)?;
     let mut layers = Vec::new();
     for i in TARGETS {
         let mut layer = LayerWeights::default();
@@ -304,40 +214,17 @@ fn read_tensors(bytes: &[u8]) -> Result<Vec<LayerWeights>, String> {
             for ((side, shape), values) in [("A", [32, input]), ("B", [output, 32])].into_iter().zip(pair) {
                 let name =
                     format!("base_model.model.model.language_model.layers.{i}.self_attn.{module}.lora_{side}.weight");
-                let value = tensors.remove(&name).ok_or_else(|| format!("Missing tensor {name}"))?;
-                let tensor: Tensor = serde_json::from_value(value).map_err(|e| format!("{name}: {e}"))?;
-                if tensor.dtype != "F32" || tensor.shape != shape {
-                    return Err(format!("Expected {name} to be F32 with shape {shape:?}"));
-                }
-                let [start, end] = tensor.data_offsets;
-                let slice = data
-                    .get(start..end)
-                    .filter(|s| s.len() == shape[0] * shape[1] * 4)
-                    .ok_or_else(|| format!("Invalid data_offsets for {name}"))?;
+                let slice = tensors.take(&name, shape, "F32")?;
                 let weights = slice.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes));
                 *values = bf16_weights(weights, side);
                 if !values.iter().all(|x| x.is_finite()) {
                     return Err(format!("Nonfinite BF16 weight in {name}"));
                 }
-                spans.push((start, end, name));
             }
         }
         layers.push(layer);
     }
-    if let Some(name) = tensors.keys().next() {
-        return Err(format!("Unexpected tensor {name}"));
-    }
-    spans.sort_unstable();
-    let mut offset = 0;
-    for (start, end, name) in spans {
-        if start != offset {
-            return Err(format!("Overlapping or missing data before {name}"));
-        }
-        offset = end;
-    }
-    if offset != data.len() {
-        return Err("Unexpected trailing data".into());
-    }
+    tensors.finish()?;
     Ok(layers)
 }
 

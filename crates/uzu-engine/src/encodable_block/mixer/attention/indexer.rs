@@ -284,6 +284,21 @@ impl<B: Backend> IndexerCache<B> {
         Ok(())
     }
 
+    pub(super) fn visit_draft(
+        &mut self,
+        rows: usize,
+        visit: &mut impl FnMut(&mut dyn GpuBuffer<B>, std::ops::Range<usize>) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
+        visit(self.block_codes.as_mut(), 0..rows * self.head_dim)?;
+        visit(self.block_scales.as_mut(), 0..rows * 2)?;
+        let tail = self.compression_ratio as usize - 1;
+        visit(&mut self.unpooled_keys, tail * self.head_dim * 2..(tail + rows) * self.head_dim * 2)?;
+        if let Some(coords) = &mut self.unpooled_rope_coordinates {
+            visit(coords, tail * 12..(tail + rows) * 12)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn cache_bytes(&self) -> usize {
         self.unpooled_keys.allocated_bytes()
             + self.block_codes.allocated_bytes()

@@ -20,10 +20,13 @@ use crate::{
 };
 pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde::Unsupported};
 
+mod adapter_file;
 mod batch;
 pub mod grammar;
 mod lora;
+pub(crate) mod qwen4_loop;
 pub use lora::{LoRA, LoRALoadError};
+pub use qwen4_loop::Qwen4Loop;
 pub(crate) mod snapshot;
 pub mod state;
 pub mod stream;
@@ -32,6 +35,8 @@ pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
     batcher: batch::DecodeBatcher<B>,
+    // Looped decoders only join after their last core pass, at layer 28.
+    loop_batcher: batch::DecodeBatcher<B>,
     priority: async_lock::RwLock<()>,
     speculator: Option<DFlashTfmSpeculator<B>>,
     sampling: Sampling<B>,
@@ -40,7 +45,8 @@ pub struct LanguageModel<B: Backend> {
     tokenizer: Arc<Tokenizer>,
     vision_model: Option<VisionModel<B>>,
     vocab_size: usize,
-    lora_compatibility: Result<(), String>,
+    qwen4_compatibility: Result<(), String>,
+    loop_compatible: bool,
 }
 
 #[derive(Debug, Error)]
@@ -149,6 +155,7 @@ impl<B: Backend> Engine<B> {
         Ok(LanguageModel {
             engine: self.clone(),
             batcher: batch::DecodeBatcher::new(),
+            loop_batcher: batch::DecodeBatcher::new(),
             priority: async_lock::RwLock::new(()),
             decoder,
             speculator,
@@ -158,7 +165,16 @@ impl<B: Backend> Engine<B> {
             tokenizer,
             vision_model,
             vocab_size,
-            lora_compatibility: lora::check_model(&config.decoder_config),
+            qwen4_compatibility: lora::check_model(&config.decoder_config),
+            loop_compatible: config.decoder_config.ple_model_config.is_none()
+                && config.decoder_config.transformer_config.layer_configs.iter().enumerate().all(|(i, l)| {
+                    l.kv_source_layer_index.is_none()
+                        && (!(qwen4_loop::START..qwen4_loop::END).contains(&i)
+                            || (l.prologue_configs.is_empty()
+                                && l.epilogue_configs.is_empty()
+                                && l.mixer.common.output_conv_config.is_none()
+                                && l.mlp.common.output_conv_config.is_none()))
+                }),
         })
     }
 }

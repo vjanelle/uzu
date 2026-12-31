@@ -1,5 +1,6 @@
 use std::{any::Any, cmp::Reverse, io, range::Range, sync::Arc};
 
+mod qwen4_loop;
 use derive_more::Debug;
 use thiserror::Error;
 
@@ -818,7 +819,9 @@ impl<B: Backend> Transformer<B> {
         state: &mut TransformerState<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
-        self.encode_steps(pass, self.batch_start(), None::<&B::ScratchBuffer>, topology, Some(state), command_buffer)
+        // Loop adapters have already run the prelude and the repeated layers.
+        let first = self.batch_start().max(pass.next_step);
+        self.encode_steps(pass, first, None::<&B::ScratchBuffer>, topology, Some(state), command_buffer)
     }
 
     /// Only the feed-forward sublayer sees rows from other sessions. Each
@@ -831,11 +834,14 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<Vec<TransformerEncodeOutput<B>>, TransformerEncodeError<B>> {
         debug_assert!(self.supports_decode_batch());
         let batch = self.residual_head.batch().expect("residual supports decode batching");
-        let first = self.batch_start();
+        let first = lanes[0].0.next_step;
+        let capture_hidden = lanes[0].0.capture_hidden;
+        debug_assert!(first >= self.batch_start());
         let (mut streams, mut lanes): (Vec<_>, Vec<_>) = lanes
             .into_iter()
             .map(|(pass, topology, state)| {
                 debug_assert_eq!(pass.next_step, first);
+                debug_assert_eq!(pass.capture_hidden, capture_hidden);
                 (pass.stream, (topology, state, pass.hidden_features))
             })
             .unzip();
@@ -883,7 +889,7 @@ impl<B: Backend> Transformer<B> {
             mixed.clear();
             let output = layer.encode_mlp(batch.batch_stream(input), &packed_topology, None, command_buffer)?;
             let keep_packed = (output.as_ref() as &dyn std::any::Any).is::<GatedResidualStream<B>>()
-                && !step.captures_hidden
+                && !(capture_hidden && step.captures_hidden)
                 && index + 1 < steps.len();
             let output = batch.batch_rows(output, rows, command_buffer);
             if keep_packed {
@@ -895,7 +901,7 @@ impl<B: Backend> Transformer<B> {
                     .map_err(TransformerEncodeError::Backend)?;
             for (part, (topology, _, features)) in parts.into_iter().zip(&mut lanes) {
                 let mut stream = batch.batch_stream(part);
-                if step.captures_hidden {
+                if capture_hidden && step.captures_hidden {
                     features.push(
                         self.residual_head
                             .capture_hidden_feature(stream.as_mut(), topology.size(), command_buffer)
@@ -912,7 +918,7 @@ impl<B: Backend> Transformer<B> {
                 let pass = TransformerPass {
                     stream,
                     hidden_features,
-                    capture_hidden: true,
+                    capture_hidden,
                     next_step: self.schedule.cache_steps.len(),
                     output_range: Some((0..topology.size()).into()),
                 };

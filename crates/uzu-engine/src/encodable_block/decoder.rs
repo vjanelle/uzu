@@ -55,7 +55,7 @@ pub struct DecoderEncodeOutput<B: Backend> {
 
 /// See [`Decoder::begin`].
 pub struct DecoderPass<B: Backend> {
-    transformer: TransformerPass<B>,
+    pub(crate) transformer: TransformerPass<B>,
     per_layer_inputs: Option<B::ScratchBuffer>,
 }
 

@@ -411,3 +411,106 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
         Ok(())
     }
 }
+
+pub(super) struct LoopKernels {
+    syndrome: super::Qwen4LoopSyndromeMetalKernel,
+    project: super::Qwen4LoopProjectMetalKernel,
+    project_rows: super::Qwen4LoopProjectRowsMetalKernel,
+    restore: super::Qwen4LoopRestoreMetalKernel,
+    norm: super::Qwen4LoopNormMetalKernel,
+    blend: super::Qwen4LoopBlendMetalKernel,
+}
+
+impl LoopKernels {
+    pub(super) fn new(context: &MetalContext) -> Result<Self, MetalError> {
+        Ok(Self {
+            norm: super::Qwen4LoopNormMetalKernel::new(context)?,
+            syndrome: super::Qwen4LoopSyndromeMetalKernel::new(context)?,
+            project: super::Qwen4LoopProjectMetalKernel::new(context)?,
+            project_rows: super::Qwen4LoopProjectRowsMetalKernel::new(context)?,
+            restore: super::Qwen4LoopRestoreMetalKernel::new(context)?,
+            blend: super::Qwen4LoopBlendMetalKernel::new(context)?,
+        })
+    }
+}
+
+impl crate::backends::common::kernel::gated_residual::Qwen4LoopKernels<Metal> for LoopKernels {
+    fn syndrome(
+        &self,
+        stream: &<Metal as Backend>::ScratchBuffer,
+        result: &mut <Metal as Backend>::GlobalGpuBuffer,
+        rows: u32,
+        cmd: &mut MetalCommandBufferEncoding,
+    ) {
+        self.syndrome.encode(stream, result, rows, cmd);
+    }
+    fn project_f32(
+        &self,
+        input: &<Metal as Backend>::ScratchBuffer,
+        weights: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        rows: u32,
+        k: u32,
+        n: u32,
+        cmd: &mut MetalCommandBufferEncoding,
+    ) {
+        if rows >= 16 {
+            self.project_rows.encode(input, weights, output, rows, k, n, cmd);
+        } else {
+            self.project.encode(input, weights, output, rows, k, n, cmd);
+        }
+    }
+    fn restore(
+        &self,
+        previous: &<Metal as Backend>::ScratchBuffer,
+        stopped: &[u32],
+        stream: &mut <Metal as Backend>::ScratchBuffer,
+        cmd: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let indices = cmd.allocate_constant_from_slice(stopped)?;
+        self.restore.encode(previous, &indices, stream, stopped.len() as u32, cmd);
+        Ok(())
+    }
+    fn normalize(
+        &self,
+        previous: &<Metal as Backend>::ScratchBuffer,
+        anchor: Option<&<Metal as Backend>::ScratchBuffer>,
+        scales: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        rows: u32,
+        adaptive: bool,
+        cmd: &mut MetalCommandBufferEncoding,
+    ) {
+        let streams = if anchor.is_some() {
+            8
+        } else {
+            4
+        };
+        self.norm.encode(previous, anchor.unwrap_or(previous), scales, output, rows, streams, u32::from(adaptive), cmd);
+    }
+    fn blend(
+        &self,
+        reference: &<Metal as Backend>::ScratchBuffer,
+        previous: Option<&<Metal as Backend>::ScratchBuffer>,
+        delta: &<Metal as Backend>::ScratchBuffer,
+        scales: &<Metal as Backend>::GlobalGpuBuffer,
+        gates: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        rows: u32,
+        adaptive: bool,
+        cmd: &mut MetalCommandBufferEncoding,
+    ) {
+        self.blend.encode(
+            reference,
+            previous.unwrap_or(reference),
+            delta,
+            scales,
+            gates,
+            output,
+            rows,
+            u32::from(previous.is_some()),
+            u32::from(adaptive),
+            cmd,
+        );
+    }
+}

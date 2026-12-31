@@ -31,7 +31,7 @@ use uzu_engine::{
     engine::{
         Engine,
         language_model::{
-            LanguageModel, LoRA,
+            LanguageModel, LoRA, Qwen4Loop,
             stream::{LanguageModelInput, LanguageModelStream},
         },
     },
@@ -50,6 +50,7 @@ pub struct UzuChatTokenBackendInstance<B: Backend> {
     engine: Arc<Engine<B>>,
     model: Arc<LanguageModel<B>>,
     lora: Option<Arc<LoRA<B>>>,
+    loop_adapter: Option<Arc<Qwen4Loop<B>>>,
     config: ChatConfig,
     stop_token_ids: Vec<i32>,
     image_pad_token_id: Option<u64>,
@@ -82,6 +83,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             engine,
             model: Arc::new(model),
             lora: None,
+            loop_adapter: None,
             config,
             stop_token_ids,
             image_pad_token_id: None,
@@ -105,13 +107,21 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                     seed,
                 } => *seed as u64,
             };
-            self.model
-                .create_empty_state_with_lora(self.max_context_length, sampling_seed, self.lora.as_deref())
-                .map_err(|err| ShojiBackendError::from(err.to_string()))
-                .map(|state| {
-                    Box::new(UzuChatTokenBackendInstanceState::new(self.model.clone(), state, sampling_seed))
-                        as Box<dyn State>
-                })
+            match &self.loop_adapter {
+                Some(adapter) => {
+                    self.model.create_empty_state_with_loop(self.max_context_length, sampling_seed, adapter.clone())
+                },
+                None => self.model.create_empty_state_with_lora(
+                    self.max_context_length,
+                    sampling_seed,
+                    self.lora.as_deref(),
+                ),
+            }
+            .map_err(|err| ShojiBackendError::from(err.to_string()))
+            .map(|state| {
+                Box::new(UzuChatTokenBackendInstanceState::new(self.model.clone(), state, sampling_seed))
+                    as Box<dyn State>
+            })
         })
     }
 
@@ -130,9 +140,9 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
     > {
         let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>().unwrap();
 
-        if state.value.get_mut().lora_digest() != self.lora_digest() {
+        if state.value.get_mut().adapter_digest() != self.adapter_digest() {
             return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
-                "The session and the chat instance use different LoRA adapters",
+                "The session and the chat instance use different adapters",
             ))));
         }
 
@@ -285,7 +295,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
     fn snapshot_layout(&self) -> Option<Vec<u8>> {
         let base = (self.model.snapshot_layout()?, &self.config, self.max_context_length?);
-        match self.lora_digest() {
+        match self.adapter_digest() {
             Some(digest) => serde_json::to_vec(&(base, digest)).ok(),
             None => serde_json::to_vec(&base).ok(),
         }
@@ -298,8 +308,26 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
         let lora = self.model.load_lora(path).map_err(|error| ShojiBackendError::from(error.to_string()))?;
         Ok(Box::new(Self {
             lora: Some(lora),
+            loop_adapter: None,
             ..self.clone()
         }))
+    }
+
+    fn with_qwen4_loop(
+        &self,
+        path: &Path,
+        fixed_passes: Option<usize>,
+    ) -> Result<Box<dyn ChatTokenBackendInstance>, ShojiBackendError> {
+        let adapter = self.model.load_qwen4_loop(path, fixed_passes).map_err(ShojiBackendError::from)?;
+        Ok(Box::new(Self {
+            lora: None,
+            loop_adapter: Some(adapter),
+            ..self.clone()
+        }))
+    }
+
+    fn adapter_digest(&self) -> Option<[u8; 32]> {
+        self.loop_adapter.as_ref().map(|a| *a.digest()).or_else(|| self.lora_digest())
     }
 
     fn lora_digest(&self) -> Option<[u8; 32]> {

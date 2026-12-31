@@ -41,3 +41,52 @@ pub trait GatedResidualReadKernel<B: Backend>: Sized + Send + Sync {
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }
+
+pub trait Qwen4LoopKernels<B: Backend>: Send + Sync {
+    fn syndrome(
+        &self,
+        stream: &B::ScratchBuffer,
+        result: &mut B::GlobalGpuBuffer,
+        rows: u32,
+        cmd: &mut B::Encoder,
+    );
+    fn restore(
+        &self,
+        previous: &B::ScratchBuffer,
+        stopped: &[u32],
+        stream: &mut B::ScratchBuffer,
+        cmd: &mut B::Encoder,
+    ) -> Result<(), B::Error>;
+    fn project_f32(
+        &self,
+        input: &B::ScratchBuffer,
+        weights: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        rows: u32,
+        k: u32,
+        n: u32,
+        cmd: &mut B::Encoder,
+    );
+    fn normalize(
+        &self,
+        previous: &B::ScratchBuffer,
+        anchor: Option<&B::ScratchBuffer>,
+        scales: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        rows: u32,
+        adaptive: bool,
+        cmd: &mut B::Encoder,
+    );
+    fn blend(
+        &self,
+        reference: &B::ScratchBuffer,
+        previous: Option<&B::ScratchBuffer>,
+        delta: &B::ScratchBuffer,
+        scales: &B::GlobalGpuBuffer,
+        gates: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        rows: u32,
+        adaptive: bool,
+        cmd: &mut B::Encoder,
+    );
+}
