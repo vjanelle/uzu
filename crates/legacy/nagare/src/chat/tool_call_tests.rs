@@ -1,5 +1,84 @@
 use super::*;
 
+fn read_file_types() -> ToolParameterTypes {
+    let schema = Value::from(serde_json::json!({
+        "properties": {"file_path": {"type":"string"}, "offset": {"type":"integer"}, "limit": {"type":"integer"}},
+        "required": ["file_path"]
+    }));
+    let grep = Value::from(serde_json::json!({"properties":{"path":{"type":"string"}}}));
+    ToolParameterTypes::from_parameters([("read_file", &schema), ("grep_search", &grep)])
+}
+
+#[test]
+fn file_path_alias_requires_an_unambiguous_schema() {
+    let call = ToolCall {
+        identifier: Some("id".into()),
+        name: "read_file".into(),
+        arguments: Value::from(serde_json::json!({"path":"hurd_types.defs","offset":"355","limit":"45"})),
+    };
+    let types = read_file_types();
+    let fixed = coerce_tool_call(&call, &types);
+    assert_eq!(fixed.identifier, call.identifier);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fixed.arguments.json).unwrap(),
+        serde_json::json!({"file_path":"hurd_types.defs","offset":355,"limit":45})
+    );
+    let grep = ToolCall {
+        name: "grep_search".into(),
+        ..call.clone()
+    };
+    assert_eq!(coerce_tool_call(&grep, &types), grep);
+    let invalid = ToolCall {
+        arguments: Value::from(serde_json::json!({"path":null})),
+        ..call.clone()
+    };
+    assert_eq!(coerce_tool_call(&invalid, &types), invalid);
+
+    for schema in [
+        serde_json::json!({"properties":{"path":{"type":"string"}},"required":["path"]}),
+        serde_json::json!({"properties":{"file_path":{"type":"string"}}}),
+        serde_json::json!({"properties":{"file_path":{},"path":{}},"required":["file_path"]}),
+        serde_json::json!({"properties":{"file_path":{}},"required":["file_path","path"]}),
+        serde_json::json!({"properties":{},"required":["file_path"]}),
+    ] {
+        let schema = Value::from(schema);
+        let types = ToolParameterTypes::from_parameters([("read_file", &schema)]);
+        assert_eq!(coerce_tool_call(&call, &types), call);
+    }
+}
+
+#[test]
+fn file_path_alias_keeps_streamed_arguments_consistent_with_the_final_call() {
+    for explicit in [false, true] {
+        let mut args = serde_json::json!({"offset":"355","path":"a","limit":"45"});
+        let mut raw = String::from(
+            "<function=read_file>\n<parameter=offset>\n355\n</parameter>\n<parameter=path>\na\n</parameter>\n<parameter=limit>\n45\n</parameter>",
+        );
+        if explicit {
+            raw.push_str("\n<parameter=file_path>\nb\n</parameter>");
+            args["file_path"] = serde_json::json!("b");
+        }
+        let stream = ToolCallArgumentStream::new(read_file_types());
+        let mut json = String::new();
+        for (end, _) in raw.char_indices() {
+            json.push_str(&stream.update(raw[..end].into()).unwrap().arguments);
+        }
+        assert_eq!(json, r#"{"offset":355"#);
+        let call = ToolCall {
+            identifier: None,
+            name: "read_file".into(),
+            arguments: Value::from(args),
+        };
+        json.push_str(&stream.finish(call).unwrap().arguments);
+        let expected = if explicit {
+            serde_json::json!({"offset":355,"path":"a","file_path":"b","limit":45})
+        } else {
+            serde_json::json!({"offset":355,"file_path":"a","limit":45})
+        };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), expected);
+    }
+}
+
 #[test]
 fn json_candidates_use_only_the_top_level_tool_name() {
     assert_eq!(json_candidate_name(r#"{"arguments":{"name":"wrong"},"name":"right"}"#).as_deref(), Some("right"));

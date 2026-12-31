@@ -58,6 +58,31 @@ async fn streams_one_complete_function_call_and_accepts_its_result() {
 }
 
 #[tokio::test]
+async fn read_file_path_alias_matches_in_streamed_and_buffered_responses() {
+    let mut body = json!({"model":"local","input":"call_path","stream":true,"tools":[
+        {"type":"function","name":"read_file","parameters":{
+            "type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]
+        }},
+        {"type":"function","name":"grep_search","parameters":{
+            "type":"object","properties":{"path":{"type":"string"}}
+        }}
+    ]});
+    let stream = events(body.clone()).await;
+    let args: String = stream
+        .iter()
+        .filter(|event| event["type"] == "response.function_call_arguments.delta")
+        .map(|event| event["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"file_path":"hurd_types.defs"}));
+    assert_eq!(stream.last().unwrap()["response"]["output"][0]["arguments"], args);
+
+    body["stream"] = json!(false);
+    let client = client(isolation::pool(1, 0).await, None, false).await;
+    let reply = client.post("/v1/responses").json(&body).dispatch().await.into_json::<Value>().await.unwrap();
+    assert_eq!(reply["output"][0]["arguments"], args);
+}
+
+#[tokio::test]
 async fn rejects_invalid_or_stateful_input_and_reports_stream_errors() {
     let client = client(isolation::pool(1, 0).await, None, false).await;
     for body in [

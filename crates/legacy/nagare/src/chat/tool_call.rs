@@ -12,7 +12,13 @@ use super::ChatSessionError;
 /// text the model wrote — so the declared schema is what restores the wire
 /// types clients validate against.
 #[derive(Clone, Default)]
-pub struct ToolParameterTypes(HashMap<String, HashMap<String, Vec<String>>>);
+pub struct ToolParameterTypes(HashMap<String, FunctionParameters>);
+
+#[derive(Clone)]
+struct FunctionParameters {
+    types: HashMap<String, Vec<String>>,
+    accepts_path_alias: bool,
+}
 
 impl ToolParameterTypes {
     pub fn from_parameters<'a>(parameters: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Self {
@@ -24,14 +30,26 @@ impl ToolParameterTypes {
             let Some(properties) = schema.get("properties").and_then(serde_json::Value::as_object) else {
                 continue;
             };
-            let parameters = properties
+            // Check the original properties. An untyped "path" is still a declared parameter.
+            let accepts_path_alias = properties.contains_key("file_path")
+                && !properties.contains_key("path")
+                && schema.get("required").and_then(serde_json::Value::as_array).is_some_and(|required| {
+                    required.iter().any(|key| key == "file_path") && !required.iter().any(|key| key == "path")
+                });
+            let types = properties
                 .iter()
                 .filter_map(|(name, property)| {
                     let types = declared_types(property, &schema, 8);
                     (!types.is_empty()).then(|| (name.clone(), types))
                 })
                 .collect();
-            functions.insert(name.to_string(), parameters);
+            functions.insert(
+                name.to_string(),
+                FunctionParameters {
+                    types,
+                    accepts_path_alias,
+                },
+            );
         }
         Self(functions)
     }
@@ -41,7 +59,14 @@ impl ToolParameterTypes {
         function: &str,
         parameter: &str,
     ) -> Option<&[String]> {
-        Some(self.0.get(function)?.get(parameter)?.as_slice())
+        Some(self.0.get(function)?.types.get(parameter)?.as_slice())
+    }
+
+    fn accepts_path_alias(
+        &self,
+        function: &str,
+    ) -> bool {
+        self.0.get(function).is_some_and(|parameters| parameters.accepts_path_alias)
     }
 }
 
@@ -163,7 +188,7 @@ fn coerce_parameter_value(
     }
 }
 
-/// Restores the declared types the markup could not carry. Applied only at
+/// Repairs an unambiguous path alias and restores declared types. Applied only at
 /// protocol boundaries: the session keeps the parser's values so its stored
 /// history stays consistent with what the template renders.
 pub fn coerce_tool_call(
@@ -174,6 +199,14 @@ pub fn coerce_tool_call(
         return tool_call.clone();
     };
     let mut changed = false;
+    if types.accepts_path_alias(&tool_call.name)
+        && !object.contains_key("file_path")
+        && object.get("path").is_some_and(serde_json::Value::is_string)
+        && let Some(path) = object.remove("path")
+    {
+        object.insert("file_path".into(), path);
+        changed = true;
+    }
     for (parameter, value) in object.iter_mut() {
         if let Some(declared) = types.declared(&tool_call.name, parameter)
             && let Some(coerced) = coerce_parameter_value(value, declared)
@@ -283,6 +316,11 @@ fn open_arguments_text(
 ) -> Option<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     for (key, param) in &call.params {
+        // A later file_path would cancel the rename. Keep this key and the rest
+        // of the call pending so the client never has to retract a fragment.
+        if key == "path" && call.name.as_deref().is_some_and(|name| types.accepts_path_alias(name)) {
+            break;
+        }
         let declared = call.name.as_deref().and_then(|function| types.declared(function, key));
         let serialized = match param {
             FramedParam::Complete(value) => serialize_param_value(value, declared),

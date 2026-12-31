@@ -449,19 +449,24 @@ mod isolation {
                     + 'a,
             >,
         > {
-            if input.last().and_then(ChatMessage::text).as_deref() == Some("call") {
+            let sample = match input.last().and_then(ChatMessage::text).as_deref() {
+                Some("call") => Some(("read", "limit", "5")),
+                Some("call_path") => Some(("read_file", "path", "hurd_types.defs")),
+                _ => None,
+            };
+            if let Some((name, key, value)) = sample {
                 use chat_message::{Output, ToolCallState};
                 let first = Output {
-                    tool_calls: vec![ToolCallState::Candidate(
-                        "<function=read>\n<parameter=limit>\n5\n</parameter>\n".into(),
-                    )],
+                    tool_calls: vec![ToolCallState::Candidate(format!(
+                        "<function={name}>\n<parameter={key}>\n{value}\n</parameter>\n"
+                    ))],
                     ..Default::default()
                 };
                 let last = Output {
                     tool_calls: vec![ToolCallState::Finished(shoji::types::basic::ToolCall {
                         identifier: Some("sampled".into()),
-                        name: "read".into(),
-                        arguments: json!({"limit":"5"}).into(),
+                        name: name.into(),
+                        arguments: json!({(key):value}).into(),
                     })],
                     finish_reason: Some(ChatReplyFinishReason::ToolCalls),
                     ..Default::default()
